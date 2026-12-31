@@ -1,6 +1,6 @@
 namespace blood_wasm_audit
 
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.1.2"
 
 /// Single decoded WebAssembly section metadata entry.
 @derive(Show)

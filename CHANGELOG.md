@@ -1,5 +1,13 @@
 # Changelog
 
+## `0.1.2` — 2026-12-31
+
+Patch release tightening step-budget accounting in `blood_redos` 3-state product cycle-bridge BFS, adding dead-end fan-out regression coverage, and refreshing measured `v0.1.2` artifacts across docs:
+
+- `pkg/redos` (`blood_redos`): Accounted for and enforced `step_cap` identically at the start of all three nested loops (`e1`/`dp`, `e2`/`dq`, and `e3`/`db`) inside `bfs_product_cycle_bridge` before `!reach_p[vp]` / `!reach_q[vq]` / `!reach_q[vb]` skips, eliminating uncounted dead-end edge scans. Added `redos_product_bridge_dead_end_fanout_bounded` in `pkg/redos/redos_tests.blood` (`47 / 47` tests passing) covering the discriminating pattern `^(?:[ab]{3})+(?:a{0,25})z(?:[ab]{4})+(?:a{0,25})?$` (bounded `inconclusive` under both `analyze_patterns` and `analyze_json`) and the matching-period control `^(?:[ab]{3})+(?:a{0,30})z(?:[ab]{3})+(?:a{0,30})?$` (`safe`).
+- `wasm` (`blood_dev_engines_wasm`): Freestanding `0`-import WASM module measured on `Windows x64` is `356,613 B` raw / `146,102 B` gzip / `117,294 B` (`114.5 KiB`) Brotli (`576` functions, `341,255 B` code section, `11` exports, `17` initial memory pages, self-audit grade `B` / risk `10`), passing `85 / 85` checks. CI `Linux x64` Brotli size may differ slightly (~0.3 KiB).
+- All packages (`pkg/*`, `wasm`, `examples`), CLI usage banner (`examples/main.blood`), and studio logos bumped from `0.1.1` to `0.1.2`.
+
 ## `0.1.1` — 2026-12-31
 
 Patch release adding 3-state product cycle-bridge detection in `blood_redos` Section 2b, expanding WASM and unit regression coverage, and synchronizing measured `v0.1.1` artifacts across docs:

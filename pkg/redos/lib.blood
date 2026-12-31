@@ -1,6 +1,6 @@
 namespace blood_redos
 
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.1.2"
 
 /// Closed byte interval `[lo, hi]` inside ASCII `0..127`.
 @derive(Copy, Show, Eq)
@@ -1309,24 +1309,32 @@ priv fn bfs_product_cycle_bridge(
                 let dq = grp_dsts[uq][iq].view_of()
                 let db = grp_dsts[ub][ib].view_of()
                 for e1 in 0u64..dp.len() {
+                    if steps_used >= step_cap {
+                        return (.None, true, steps_used)
+                    }
+                    steps_used += 1u64
                     let vp = dp[e1]
                     if !reach_p[vp] {
                         continue
                     }
                     for e2 in 0u64..dq.len() {
+                        if steps_used >= step_cap {
+                            return (.None, true, steps_used)
+                        }
+                        steps_used += 1u64
                         let vq = dq[e2]
                         if !reach_q[vq] {
                             continue
                         }
                         for e3 in 0u64..db.len() {
-                            let vb = db[e3]
-                            if !reach_q[vb] {
-                                continue
-                            }
                             if steps_used >= step_cap {
                                 return (.None, true, steps_used)
                             }
                             steps_used += 1u64
+                            let vb = db[e3]
+                            if !reach_q[vb] {
+                                continue
+                            }
                             if vp == p && vq == q && vb == q {
                                 let rev: Vec<u8> = [bp]
                                 let cur_idx = head_idx

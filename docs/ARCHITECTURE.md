@@ -41,7 +41,7 @@ Neither `.wasm` artifacts nor `.blood-db/` caches are committed to Git. Both `.g
 ## Self-Audit Finding
 
 When `wasm_audit_module` audits the freshly built `blood_dev_engines.wasm` module itself, it reports:
-- `grade: "B"`, `riskScore: 10`, `zeroImports: true`, `importCount: 0`, `exportCount: 11`, `functionCount: 576`, `codeBytes: 341072`, `memory.minPages: 17`.
+- `grade: "B"`, `riskScore: 10`, `zeroImports: true`, `importCount: 0`, `exportCount: 11`, `functionCount: 576`, `codeBytes: 341255`, `memory.minPages: 17`.
 - The single 10-point finding (`WASM002`) reflects that the LLVM `wasm32-unknown-unknown` linker emits linear memory without a declared `max` page bound.
 
 ## Engine Notes & Known Scope Bounds

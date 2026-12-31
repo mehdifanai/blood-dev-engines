@@ -1,6 +1,6 @@
 namespace blood_pubgrub
 
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.1.2"
 
 /// Semantic version `major.minor.patch` with optional prerelease tag.
 @derive(Show, Eq)
