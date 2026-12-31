@@ -1,5 +1,13 @@
 # Changelog
 
+## `0.1.1` — 2026-12-31
+
+Patch release adding 3-state product cycle-bridge detection in `blood_redos` Section 2b, expanding WASM and unit regression coverage, and synchronizing measured `v0.1.1` artifacts across docs:
+
+- `pkg/redos` (`blood_redos`): Added byte-grouped, parent-pointer `bfs_product_cycle_bridge` (`MAX_PRODUCT_QUEUE = 1024`, `MAX_PRODUCT_STEPS = 16,384`/pair, `MAX_TOTAL_PRODUCT_STEPS = 65,536` global, no length cap) over `(u_p, u_q, u_b)` starting at `(p, q, p)` to detect multi-symbol cycle-bridged IDA pairs (`^.*(?:-|ab)(?:[ab][ab])+$`, `^.*(?:-|ab)(?:[ab]{2})+$`, `^.*(?:x|ab)(?:[ab]{3})+$`, `^.*(?:x|ab)(?:a[ab])+$`, `^.*(?:x|ab)(?:[ab]b)+$`, `^(?:ab)+(?:-|ab)(?:ab)+$`, `(abcdefgh)+.*(abcdefgh)+`, and `(abcdefghijklm)+.*(abcdefghijklm)+`), while keeping phase-locked unambiguous patterns (`^.*(?:x|ab)(?:[ab]a)+$`, `^.*(?:x|ab)(?:b[ab])+$`, `^.*-(?:[ab][ab])+$`, `^(?:aaa)+b(?:aaaaa)+$`, `^(?:\d{4})+-(?:\d{5})+$`) `safe`. Also broke immediately on `MAX_EDA_QUEUE` inside Section 1 EDA BFS to prevent queue-draining stalls on large cyclic quantifiers (`(a{0,50}z{25})*x(a{0,50}z{25})*` fails safely to `inconclusive` in `< 200 ms`).
+- `wasm` (`blood_dev_engines_wasm`): Freestanding `0`-import WASM module now measures `356,430 B` raw / `146,028 B` gzip / `116,999 B` (`114.3 KiB`) Brotli (`576` functions, `341,072 B` code section, `11` exports, `17` initial memory pages, self-audit grade `B` / risk `10`), passing `85 / 85` checks.
+- All packages (`pkg/*`, `wasm`, `examples`) and studio logos bumped from `0.1.0` to `0.1.1`.
+
 ## `0.1.0` — 2026-12-31
 
 Initial multi-package Blood `v0.0.28` workspace release containing six zero-capability (`caps: []`) developer engines, a freestanding `0`-import WebAssembly module (`112.4 KiB` Brotli), a native `std.sys`-only CLI, SHA-pinned CI/Pages/Release/Blood-Scan workflows, and an anti-slop browser WASM Studio:

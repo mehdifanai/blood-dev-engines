@@ -1,6 +1,6 @@
 namespace blood_redos
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 
 /// Closed byte interval `[lo, hi]` inside ASCII `0..127`.
 @derive(Copy, Show, Eq)
@@ -34,6 +34,9 @@ const MAX_BFS_QUEUE: u64 = 4096u64
 const MAX_BFS_LEN: u64 = 512u64
 const MAX_BRIDGE_QUEUE: u64 = 512u64
 const MAX_BRIDGE_LEN: u64 = 16u64
+const MAX_PRODUCT_QUEUE: u64 = 1024u64
+const MAX_PRODUCT_STEPS: u64 = 16384u64
+const MAX_TOTAL_PRODUCT_STEPS: u64 = 65536u64
 const UNBOUNDED: u64 = 999999u64
 
 struct Parser {
@@ -1246,6 +1249,129 @@ priv fn try_shared_bridge_ida(
     (.None, false, "")
 }
 
+/// Searches the 3-state product `(u_p, u_q, u_b)` starting at `(p, q, p)` for a shortest
+/// non-empty word `w` such that `p --w--> p`, `q --w--> q`, and `p --w--> q`.
+/// Uses byte-grouped edge lists (3-way sorted merge on `reps` rank) and parent pointers to
+/// avoid `deg^3` mismatch scans and per-node string cloning, bounded by `MAX_PRODUCT_QUEUE`,
+/// `MAX_PRODUCT_STEPS`, and caller-supplied `global_budget`.
+/// Returns `(word_opt, hit_limit, steps_used)`.
+priv fn bfs_product_cycle_bridge(
+    grp_rank: [Vec<u64>],
+    grp_sym: [Vec<u8>],
+    grp_dsts: [Vec<Vec<u64>>],
+    reach_p: [bool],
+    reach_q: [bool],
+    n: u64,
+    p: u64,
+    q: u64,
+    global_budget: u64
+) -> (Option<str>, bool, u64) {
+    if n == 0u64 || n > 1024u64 || p == q {
+        return (.None, n > 1024u64, 0u64)
+    }
+    if global_budget == 0u64 {
+        return (.None, true, 0u64)
+    }
+    let step_cap = if global_budget < MAX_PRODUCT_STEPS { global_budget } else { MAX_PRODUCT_STEPS }
+    let steps_used: u64 = 0u64
+    let n2 = n * n
+    let visited: Set<u64> = Set.new()
+    visited.insert(p * n2 + q * n + p)
+    let q_up: Vec<u64> = [p]
+    let q_uq: Vec<u64> = [q]
+    let q_ub: Vec<u64> = [p]
+    let q_parent: Vec<u64> = [0u64]
+    let q_byte: Vec<u8> = [0u8]
+    let head: u64 = 0u64
+    while head < q_up.len() {
+        if steps_used >= step_cap {
+            return (.None, true, steps_used)
+        }
+        steps_used += 1u64
+        let head_idx = head
+        let up = q_up[head_idx]
+        let uq = q_uq[head_idx]
+        let ub = q_ub[head_idx]
+        head += 1u64
+        let rp_k = grp_rank[up].view_of()
+        let rq_k = grp_rank[uq].view_of()
+        let rb_k = grp_rank[ub].view_of()
+        let ip: u64 = 0u64
+        let iq: u64 = 0u64
+        let ib: u64 = 0u64
+        while ip < rp_k.len() && iq < rq_k.len() && ib < rb_k.len() {
+            let kp = rp_k[ip]
+            let kq = rq_k[iq]
+            let kb = rb_k[ib]
+            if kp == kq && kp == kb {
+                let bp = grp_sym[up][ip]
+                let dp = grp_dsts[up][ip].view_of()
+                let dq = grp_dsts[uq][iq].view_of()
+                let db = grp_dsts[ub][ib].view_of()
+                for e1 in 0u64..dp.len() {
+                    let vp = dp[e1]
+                    if !reach_p[vp] {
+                        continue
+                    }
+                    for e2 in 0u64..dq.len() {
+                        let vq = dq[e2]
+                        if !reach_q[vq] {
+                            continue
+                        }
+                        for e3 in 0u64..db.len() {
+                            let vb = db[e3]
+                            if !reach_q[vb] {
+                                continue
+                            }
+                            if steps_used >= step_cap {
+                                return (.None, true, steps_used)
+                            }
+                            steps_used += 1u64
+                            if vp == p && vq == q && vb == q {
+                                let rev: Vec<u8> = [bp]
+                                let cur_idx = head_idx
+                                while cur_idx > 0u64 {
+                                    rev.push(q_byte[cur_idx])
+                                    cur_idx = q_parent[cur_idx]
+                                }
+                                let wb = std.bytes.Bytes.with_capacity(rev.len())
+                                let ri = rev.len()
+                                while ri > 0u64 {
+                                    ri -= 1u64
+                                    wb.push_byte(rev[ri])
+                                }
+                                return (.Some(wb.to_str() ?? "a"), false, steps_used)
+                            }
+                            let key = vp * n2 + vq * n + vb
+                            if !visited.contains(key) {
+                                if q_up.len() >= MAX_PRODUCT_QUEUE {
+                                    return (.None, true, steps_used)
+                                }
+                                visited.insert(key)
+                                q_up.push(vp)
+                                q_uq.push(vq)
+                                q_ub.push(vb)
+                                q_parent.push(head_idx)
+                                q_byte.push(bp)
+                            }
+                        }
+                    }
+                }
+                ip += 1u64
+                iq += 1u64
+                ib += 1u64
+            } else if kp <= kq && kp <= kb {
+                ip += 1u64
+            } else if kq <= kp && kq <= kb {
+                iq += 1u64
+            } else {
+                ib += 1u64
+            }
+        }
+    }
+    (.None, false, steps_used)
+}
+
 /// Complete ReDoS & equivalence analysis output.
 @derive(Show)
 pub struct RedosResult {
@@ -1788,6 +1914,7 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
         let q_s2: Vec<u64> = []
         let q_div: Vec<bool> = []
         let q_w: Vec<str> = []
+        let q_capped = false
 
         // Seed 1-symbol moves from (q, q)
         let row = adj[q].view_of()
@@ -1799,13 +1926,12 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
                     continue
                 }
                 let is_div = (d1 != d2) || (c1 >= 2u64) || (c2 >= 2u64)
-                let wb = std.bytes.Bytes.with_capacity(1u64)
-                wb.push_byte(b1)
-                let ws = wb.to_str() ?? "a"
                 if d1 == q && d2 == q && is_div {
+                    let wb = std.bytes.Bytes.with_capacity(1u64)
+                    wb.push_byte(b1)
                     eda_found = true
                     eda_state = q
-                    eda_pump = ws
+                    eda_pump = wb.to_str() ?? "a"
                     break
                 }
                 if !can_reach_q[d1] || !can_reach_q[d2] {
@@ -1817,21 +1943,24 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
                     if q_s1.len() >= MAX_EDA_QUEUE {
                         hit_limit = true
                         limit_reason = "product-graph queue cap exceeded"
-                    } else {
-                        seen[key] = true
-                        q_s1.push(d1)
-                        q_s2.push(d2)
-                        q_div.push(is_div)
-                        q_w.push(ws)
+                        q_capped = true
+                        break
                     }
+                    seen[key] = true
+                    let wb = std.bytes.Bytes.with_capacity(1u64)
+                    wb.push_byte(b1)
+                    q_s1.push(d1)
+                    q_s2.push(d2)
+                    q_div.push(is_div)
+                    q_w.push(wb.to_str() ?? "a")
                 }
             }
-            if eda_found {
+            if eda_found || q_capped {
                 break
             }
         }
         let hd: u64 = 0u64
-        while !eda_found && hd < q_s1.len() {
+        while !eda_found && !q_capped && hd < q_s1.len() {
             let s1 = q_s1[hd]
             let s2 = q_s2[hd]
             let dv = q_div[hd]
@@ -1852,14 +1981,13 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
                         continue
                     }
                     let ndiv = dv || (d1 != d2) || (c1 >= 2u64) || (c2 >= 2u64)
-                    let wb = std.bytes.Bytes.with_capacity(w.len() + 1u64)
-                    wb.push_str(w)
-                    wb.push_byte(b1)
-                    let ws = wb.to_str() ?? "a"
                     if d1 == q && d2 == q && ndiv {
+                        let wb = std.bytes.Bytes.with_capacity(w.len() + 1u64)
+                        wb.push_str(w)
+                        wb.push_byte(b1)
                         eda_found = true
                         eda_state = q
-                        eda_pump = ws
+                        eda_pump = wb.to_str() ?? "a"
                         break
                     }
                     if !can_reach_q[d1] || !can_reach_q[d2] {
@@ -1871,16 +1999,20 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
                         if q_s1.len() >= MAX_EDA_QUEUE {
                             hit_limit = true
                             limit_reason = "product-graph queue cap exceeded"
-                        } else {
-                            seen[key] = true
-                            q_s1.push(d1)
-                            q_s2.push(d2)
-                            q_div.push(ndiv)
-                            q_w.push(ws)
+                            q_capped = true
+                            break
                         }
+                        seen[key] = true
+                        let wb = std.bytes.Bytes.with_capacity(w.len() + 1u64)
+                        wb.push_str(w)
+                        wb.push_byte(b1)
+                        q_s1.push(d1)
+                        q_s2.push(d2)
+                        q_div.push(ndiv)
+                        q_w.push(wb.to_str() ?? "a")
                     }
                 }
-                if eda_found {
+                if eda_found || q_capped {
                     break
                 }
             }
@@ -2164,6 +2296,11 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
     let cw_has: Vec<bool> = Vec.filled(max_active, false)
     let cw_val: Vec<str> = Vec.filled(max_active, "")
     let cw_lim: Vec<bool> = Vec.filled(max_active, false)
+    let grp_ready = false
+    let grp_rank: Vec<Vec<u64>> = []
+    let grp_sym: Vec<Vec<u8>> = []
+    let grp_dsts: Vec<Vec<Vec<u64>>> = []
+    let total_product_steps: u64 = MAX_TOTAL_PRODUCT_STEPS
     for i in 0u64..max_active {
         if !is_cyclic[i] {
             continue
@@ -2188,15 +2325,21 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
                 cw_val[i] = w
             }
         }
-        if cw_has[i] {
-            let cw = cw_val[i].clone()
-            for j in 0u64..max_active {
-                if i == j || !is_cyclic[j] || !reach_cache[j][p] || reach_cache[i][active_states[j]] {
-                    continue
-                }
-                let q = active_states[j]
+        if !cw_has[i] && cw_lim[i] {
+            hit_limit = true
+            limit_reason = "multi-char IDA cycle cap exceeded"
+        }
+        for j in 0u64..max_active {
+            if i == j || !is_cyclic[j] || !reach_cache[j][p] || reach_cache[i][active_states[j]] {
+                continue
+            }
+            let q = active_states[j]
+            if cw_has[i] {
+                let cw = cw_val[i].clone()
+                let tried_cw = false
                 if state_cycles_on_word(nfa, q, cw) {
                     if word_reaches_state_steps(nfa, p, q, cw) is .Some(min_reps) {
+                        tried_cw = true
                         let (res_opt, bfs_lim) = try_multichar_ida(nfa, reps, pattern, n, p, q, cw, min_reps)
                         if res_opt is .Some(res) {
                             return res
@@ -2205,9 +2348,53 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
                             hit_limit = true
                             limit_reason = "multi-char IDA witness synthesis BFS cap exceeded"
                         }
-                        continue
                     }
                 }
+                if !tried_cw {
+                    if !cw_done[j] {
+                        let (opt_q, lim_q) = find_short_cycle_word(nfa, reps, q, reach_cache[j].view_of())
+                        cw_done[j] = true
+                        cw_lim[j] = lim_q
+                        if opt_q is .Some(wq) {
+                            cw_has[j] = true
+                            cw_val[j] = wq
+                        }
+                    }
+                    if cw_has[j] {
+                        let cw_q = cw_val[j].clone()
+                        let common = if state_cycles_on_word(nfa, p, cw_q) {
+                            cw_q
+                        } else {
+                            let l1 = cw.len()
+                            let l2 = cw_q.len()
+                            let g = gcd_u64(l1, l2)
+                            let lcm = (l1 / g) * l2
+                            if lcm > 0u64 && lcm <= 30u64 {
+                                let c1 = repeat_str(cw, lcm / l1)
+                                let c2 = repeat_str(cw_q, lcm / l2)
+                                if c1 == c2 { c1 } else { "" }
+                            } else {
+                                ""
+                            }
+                        }
+                        if !common.is_empty() && state_cycles_on_word(nfa, p, common) && state_cycles_on_word(nfa, q, common) {
+                            if word_reaches_state_steps(nfa, p, q, common) is .Some(min_reps) {
+                                let (res_opt, bfs_lim) = try_multichar_ida(nfa, reps, pattern, n, p, q, common, min_reps)
+                                if res_opt is .Some(res) {
+                                    return res
+                                }
+                                if bfs_lim {
+                                    hit_limit = true
+                                    limit_reason = "multi-char IDA witness synthesis BFS cap exceeded"
+                                }
+                            }
+                        }
+                    } else if cw_lim[j] {
+                        hit_limit = true
+                        limit_reason = "multi-char IDA cycle cap exceeded"
+                    }
+                }
+            } else if self_syms[p].len() > 0u64 {
                 if !cw_done[j] {
                     let (opt_q, lim_q) = find_short_cycle_word(nfa, reps, q, reach_cache[j].view_of())
                     cw_done[j] = true
@@ -2219,24 +2406,9 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
                 }
                 if cw_has[j] {
                     let cw_q = cw_val[j].clone()
-                    let common = if state_cycles_on_word(nfa, p, cw_q) {
-                        cw_q
-                    } else {
-                        let l1 = cw.len()
-                        let l2 = cw_q.len()
-                        let g = gcd_u64(l1, l2)
-                        let lcm = (l1 / g) * l2
-                        if lcm > 0u64 && lcm <= 30u64 {
-                            let c1 = repeat_str(cw, lcm / l1)
-                            let c2 = repeat_str(cw_q, lcm / l2)
-                            if c1 == c2 { c1 } else { "" }
-                        } else {
-                            ""
-                        }
-                    }
-                    if !common.is_empty() && state_cycles_on_word(nfa, p, common) && state_cycles_on_word(nfa, q, common) {
-                        if word_reaches_state_steps(nfa, p, q, common) is .Some(min_reps) {
-                            let (res_opt, bfs_lim) = try_multichar_ida(nfa, reps, pattern, n, p, q, common, min_reps)
+                    if state_cycles_on_word(nfa, p, cw_q) {
+                        if word_reaches_state_steps(nfa, p, q, cw_q) is .Some(min_reps) {
+                            let (res_opt, bfs_lim) = try_multichar_ida(nfa, reps, pattern, n, p, q, cw_q, min_reps)
                             if res_opt is .Some(res) {
                                 return res
                             }
@@ -2251,44 +2423,73 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
                     limit_reason = "multi-char IDA cycle cap exceeded"
                 }
             }
-        } else {
-            if cw_lim[i] {
-                hit_limit = true
-                limit_reason = "multi-char IDA cycle cap exceeded"
-            }
-            if self_syms[p].len() > 0u64 {
-                for j in 0u64..max_active {
-                    if i == j || !is_cyclic[j] || !reach_cache[j][p] || reach_cache[i][active_states[j]] {
-                        continue
+            if !grp_ready {
+                let byte_rank: Vec<u64> = Vec.filled(128u64, 9999u64)
+                for ri in 0u64..reps.len() {
+                    let rb = reps[ri].to_u64()
+                    if rb < 128u64 {
+                        byte_rank[rb] = ri
                     }
-                    let q = active_states[j]
-                    if !cw_done[j] {
-                        let (opt_q, lim_q) = find_short_cycle_word(nfa, reps, q, reach_cache[j].view_of())
-                        cw_done[j] = true
-                        cw_lim[j] = lim_q
-                        if opt_q is .Some(wq) {
-                            cw_has[j] = true
-                            cw_val[j] = wq
-                        }
-                    }
-                    if cw_has[j] {
-                        let cw_q = cw_val[j].clone()
-                        if state_cycles_on_word(nfa, p, cw_q) {
-                            if word_reaches_state_steps(nfa, p, q, cw_q) is .Some(min_reps) {
-                                let (res_opt, bfs_lim) = try_multichar_ida(nfa, reps, pattern, n, p, q, cw_q, min_reps)
-                                if res_opt is .Some(res) {
-                                    return res
-                                }
-                                if bfs_lim {
-                                    hit_limit = true
-                                    limit_reason = "multi-char IDA witness synthesis BFS cap exceeded"
-                                }
+                }
+                for u in 0u64..n {
+                    let ranks: Vec<u64> = []
+                    let syms: Vec<u8> = []
+                    let dsts_list: Vec<Vec<u64>> = []
+                    let row = adj[u].view_of()
+                    let e: u64 = 0u64
+                    while e < row.len() {
+                        let (d0, b0, _c0) = row[e]
+                        let bucket: Vec<u64> = [d0]
+                        e += 1u64
+                        while e < row.len() {
+                            let (d1, b1, _c1) = row[e]
+                            if b1 != b0 {
+                                break
                             }
+                            bucket.push(d1)
+                            e += 1u64
                         }
-                    } else if cw_lim[j] {
-                        hit_limit = true
-                        limit_reason = "multi-char IDA cycle cap exceeded"
+                        let rk = if b0.to_u64() < 128u64 { byte_rank[b0.to_u64()] } else { 9999u64 }
+                        ranks.push(rk)
+                        syms.push(b0)
+                        dsts_list.push(bucket)
                     }
+                    grp_rank.push(ranks)
+                    grp_sym.push(syms)
+                    grp_dsts.push(dsts_list)
+                }
+                grp_ready = true
+            }
+            if total_product_steps == 0u64 {
+                hit_limit = true
+                limit_reason = "multi-char product cycle-bridge cap exceeded"
+            } else {
+                let (pw_opt, prod_lim, used_steps) = bfs_product_cycle_bridge(
+                    grp_rank.view_of(),
+                    grp_sym.view_of(),
+                    grp_dsts.view_of(),
+                    reach_cache[i].view_of(),
+                    reach_cache[j].view_of(),
+                    n,
+                    p,
+                    q,
+                    total_product_steps
+                )
+                total_product_steps = if used_steps >= total_product_steps { 0u64 } else { total_product_steps - used_steps }
+                if pw_opt is .Some(pw) {
+                    let (res_opt, bfs_lim) = try_multichar_ida(nfa, reps, pattern, n, p, q, pw, 1u64)
+                    if res_opt is .Some(res) {
+                        return res
+                    }
+                    hit_limit = true
+                    limit_reason = if bfs_lim {
+                        "multi-char IDA witness synthesis BFS cap exceeded"
+                    } else {
+                        "product cycle-bridge witness verification inconclusive"
+                    }
+                } else if prod_lim {
+                    hit_limit = true
+                    limit_reason = "multi-char product cycle-bridge cap exceeded"
                 }
             }
         }

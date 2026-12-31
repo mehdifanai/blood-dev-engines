@@ -1,6 +1,6 @@
 namespace blood_dagre
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 
 /// Layout flow direction.
 @derive(Copy, Show, Eq)
