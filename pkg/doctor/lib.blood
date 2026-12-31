@@ -61,11 +61,18 @@ priv fn strip_quotes(s: str) -> str {
 priv fn extract_manifest_string(text: str, key: str) -> Option<str> {
     let lines = text.lines()
     for i in 0u64..lines.len() {
-        let t = lines[i].trim()
+        let no_comment = strip_line_comment(lines[i])
+        let t = no_comment.trim()
         if t.starts_with(key) {
             let after = t[key.len()..t.len()].trim()
             if after.starts_with(":") {
-                let val = strip_quotes(after[1u64..after.len()].trim())
+                let raw_val = after[1u64..after.len()].trim()
+                let no_comma = if raw_val.ends_with(",") {
+                    raw_val[0u64..(raw_val.len() - 1u64)].trim()
+                } else {
+                    raw_val
+                }
+                let val = strip_quotes(no_comma)
                 return .Some(val)
             }
         }
@@ -288,10 +295,16 @@ priv fn check_workflow_text(path: str, content: str, mut findings: Vec<DoctorFin
             continue
         }
         if ln.starts_with("run:") || ln.starts_with("- run:") {
-            let rafter = if ln.starts_with("- run:") { ln[6u64..ln.len()].trim() } else { ln[4u64..ln.len()].trim() }
+            let is_dash = ln.starts_with("- run:")
+            let rafter = if is_dash { ln[6u64..ln.len()].trim() } else { ln[4u64..ln.len()].trim() }
             if rafter.starts_with("|") || rafter.starts_with(">") {
                 in_run_block = true
-                run_block_indent = indent
+                run_block_indent = if is_dash {
+                    let after_dash = ln[1u64..ln.len()]
+                    indent + 1u64 + leading_ws(after_dash)
+                } else {
+                    indent
+                }
             }
             continue
         }

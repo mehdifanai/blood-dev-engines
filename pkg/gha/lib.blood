@@ -84,10 +84,21 @@ priv fn strip_quotes(s: str) -> str {
 priv fn strip_yaml_comment(s: str) -> str {
     let in_sq = false
     let in_dq = false
+    let escaped = false
     let i: u64 = 0u64
     let n = s.len()
     while i < n {
         let b = s.byte(i)
+        if in_dq && escaped {
+            escaped = false
+            i += 1u64
+            continue
+        }
+        if in_dq && b == 92u8 {
+            escaped = true
+            i += 1u64
+            continue
+        }
         if b == 39u8 && !in_dq {
             in_sq = !in_sq
         } else if b == 34u8 && !in_sq {
@@ -122,10 +133,21 @@ priv fn is_hex40(s: str) -> bool {
 priv fn split_kv(trimmed: str) -> Option<(str, str)> {
     let in_sq = false
     let in_dq = false
+    let escaped = false
     let i: u64 = 0u64
     let n = trimmed.len()
     while i < n {
         let b = trimmed.byte(i)
+        if in_dq && escaped {
+            escaped = false
+            i += 1u64
+            continue
+        }
+        if in_dq && b == 92u8 {
+            escaped = true
+            i += 1u64
+            continue
+        }
         if b == 39u8 && !in_dq {
             in_sq = !in_sq
         } else if b == 34u8 && !in_sq {
@@ -376,6 +398,69 @@ priv fn parse_inline_triggers(val: str, mut triggers: Vec<str>) -> bool {
         return found_prt
     }
     add_trigger(mut triggers, vclean)
+}
+
+/// Extracts `ref` and `persist-credentials` from flow-style `with: { ref: "...", persist-credentials: false }`.
+priv fn parse_flow_with(val: str, step_ref: str, step_persist: str) -> (str, str) {
+    let cur_ref = step_ref.clone()
+    let cur_persist = step_persist.clone()
+    let t = strip_yaml_comment(val).trim()
+    if !(t.starts_with("{") && t.ends_with("}")) {
+        return (cur_ref, cur_persist)
+    }
+    let inner = t[1u64..(t.len() - 1u64)].clone()
+    let in_sq = false
+    let in_dq = false
+    let escaped = false
+    let depth: i64 = 0i64
+    let seg_start: u64 = 0u64
+    let n = inner.len()
+    let i: u64 = 0u64
+    while i <= n {
+        let at_sep = i == n
+        if !at_sep {
+            let b = inner.byte(i)
+            if in_dq && escaped {
+                escaped = false
+                i += 1u64
+                continue
+            }
+            if in_dq && b == 92u8 {
+                escaped = true
+                i += 1u64
+                continue
+            }
+            if b == 39u8 && !in_dq {
+                in_sq = !in_sq
+            } else if b == 34u8 && !in_sq {
+                in_dq = !in_dq
+            } else if !in_sq && !in_dq {
+                if b == 123u8 || b == 91u8 {
+                    depth += 1i64
+                } else if (b == 125u8 || b == 93u8) && depth > 0i64 {
+                    depth -= 1i64
+                } else if b == 44u8 && depth == 0i64 {
+                    at_sep = true
+                }
+            }
+        }
+        if at_sep {
+            let seg = inner[seg_start..i].trim()
+            if !seg.is_empty() {
+                if split_kv(seg) is .Some((wk, wv)) {
+                    let wkl = std.text.ascii_lower_str(wk)
+                    if wkl == "ref" {
+                        cur_ref = wv
+                    } else if wkl == "persist-credentials" {
+                        cur_persist = wv
+                    }
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    (cur_ref, cur_persist)
 }
 
 /// Checks flow-style `permissions: { contents: write, ... }` for broad top-level `contents: write`.
@@ -744,7 +829,9 @@ pub fn audit_workflow(yaml_text: str, file_name: str) -> AuditResult {
                     step_uses_line = 0u64
                     step_ref = ""
                     step_persist = ""
-                    let rest = trimmed[1u64..trimmed.len()].trim()
+                    let after_dash = trimmed[1u64..trimmed.len()]
+                    let key_col = indent + 1u64 + leading_spaces(after_dash)
+                    let rest = after_dash.trim()
                     if split_kv(rest) is .Some((sk, sv)) {
                         let skl = std.text.ascii_lower_str(sk)
                         if skl == "name" {
@@ -755,18 +842,25 @@ pub fn audit_workflow(yaml_text: str, file_name: str) -> AuditResult {
                         } else if skl == "run" {
                             if sv.starts_with("|") || sv.starts_with(">") {
                                 in_run_block = true
-                                run_block_indent = indent
+                                run_block_indent = key_col
                                 run_block_start_line = line_no
                                 run_block_buf = std.bytes.Bytes.with_capacity(128u64)
                             } else {
                                 scan_run_expressions(sv, line_no, file, cur_job, step_name, mut findings)
                             }
                         } else if skl == "with" {
-                            in_with = true
-                            with_indent = indent + 1u64
+                            let sv_clean = strip_yaml_comment(sv).trim()
+                            if sv_clean.starts_with("{") && sv_clean.ends_with("}") {
+                                let (nref, nper) = parse_flow_with(sv, step_ref, step_persist)
+                                step_ref = nref
+                                step_persist = nper
+                            } else {
+                                in_with = true
+                                with_indent = key_col
+                            }
                         } else if skl == "env" {
                             in_step_env = true
-                            step_env_indent = indent + 1u64
+                            step_env_indent = key_col
                         }
                     }
                 } else if has_active_step {
@@ -801,8 +895,15 @@ pub fn audit_workflow(yaml_text: str, file_name: str) -> AuditResult {
                                 scan_run_expressions(sv, line_no, file, cur_job, step_name, mut findings)
                             }
                         } else if skl == "with" {
-                            in_with = true
-                            with_indent = indent
+                            let sv_clean = strip_yaml_comment(sv).trim()
+                            if sv_clean.starts_with("{") && sv_clean.ends_with("}") {
+                                let (nref, nper) = parse_flow_with(sv, step_ref, step_persist)
+                                step_ref = nref
+                                step_persist = nper
+                            } else {
+                                in_with = true
+                                with_indent = indent
+                            }
                         } else if skl == "env" {
                             in_step_env = true
                             step_env_indent = indent
@@ -950,33 +1051,7 @@ pub fn audit_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
         }
     }
 
-    out.push_str("{\"ok\":true,\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"summary\":{\"total\":")
-    out.push_u64(res.findings.len())
-    out.push_str(",\"error\":")
-    out.push_u64(errs)
-    out.push_str(",\"warning\":")
-    out.push_u64(warns)
-    out.push_str(",\"note\":")
-    out.push_u64(notes)
-    out.push_str(",\"riskScore\":")
-    out.push_u64(res.risk_score)
-    out.push_str(",\"pullRequestTarget\":")
-    out.push_str(if res.has_pull_request_target { "true" } else { "false" })
-    out.push_str(",\"triggers\":[")
-    for i in 0u64..res.triggers.len() {
-        if i > 0u64 {
-            out.push_byte(44u8)
-        }
-        std.json.push_str(mut out, res.triggers[i])
-    }
-    out.push_str("],\"jobs\":[")
-    for i in 0u64..res.jobs.len() {
-        if i > 0u64 {
-            out.push_byte(44u8)
-        }
-        std.json.push_str(mut out, res.jobs[i])
-    }
-    out.push_str("]},\"runs\":[{\"tool\":{\"driver\":{\"name\":\"blood-gha\",\"version\":")
+    out.push_str("{\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"blood-gha\",\"version\":")
     std.json.push_str(mut out, VERSION)
     out.push_str(",\"rules\":[")
     write_rule_entry(mut out, "GHA001", "TemplateInjection", "Untrusted expression interpolated directly inside run: shell command", "error")
@@ -1011,7 +1086,33 @@ pub fn audit_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
             out.push_str("}}}]}")
         }
     }
-    out.push_str("]}]}")
+    out.push_str("]}],\"properties\":{\"ok\":true,\"summary\":{\"total\":")
+    out.push_u64(res.findings.len())
+    out.push_str(",\"error\":")
+    out.push_u64(errs)
+    out.push_str(",\"warning\":")
+    out.push_u64(warns)
+    out.push_str(",\"note\":")
+    out.push_u64(notes)
+    out.push_str(",\"riskScore\":")
+    out.push_u64(res.risk_score)
+    out.push_str(",\"pullRequestTarget\":")
+    out.push_str(if res.has_pull_request_target { "true" } else { "false" })
+    out.push_str(",\"triggers\":[")
+    for i in 0u64..res.triggers.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, res.triggers[i])
+    }
+    out.push_str("],\"jobs\":[")
+    for i in 0u64..res.jobs.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, res.jobs[i])
+    }
+    out.push_str("]}}}")
 }
 
 /// Convenience string wrapper returning SARIF 2.1.0 JSON.

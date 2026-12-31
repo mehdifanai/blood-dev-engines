@@ -23,8 +23,17 @@ struct AstNode {
 }
 
 const MAX_AST_NODES: u64 = 1024u64
-const MAX_NFA_STATES: u64 = 256u64
-const MAX_DFA_STATES: u64 = 160u64
+const MAX_NFA_STATES: u64 = 512u64
+const MAX_DFA_STATES: u64 = 256u64
+const MAX_QUANT_BOUND: u64 = 128u64
+const MAX_ACTIVE_STATES: u64 = 256u64
+const MAX_EDA_PRODUCT: u64 = 131072u64
+const MAX_EDA_QUEUE: u64 = 2048u64
+const MAX_EDA_PUMP_LEN: u64 = 24u64
+const MAX_BFS_QUEUE: u64 = 4096u64
+const MAX_BFS_LEN: u64 = 512u64
+const MAX_BRIDGE_QUEUE: u64 = 512u64
+const MAX_BRIDGE_LEN: u64 = 16u64
 const UNBOUNDED: u64 = 999999u64
 
 struct Parser {
@@ -77,7 +86,23 @@ priv fn push_node(mut p: Parser, move node: AstNode) -> Result<u64, str> {
     .Ok(id)
 }
 
-priv fn escape_ranges(ch: u8) -> Vec<CharRange> {
+priv fn is_ascii_alnum(ch: u8) -> bool {
+    (ch >= 48u8 && ch <= 57u8) || (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8)
+}
+
+priv fn escape_err(ch: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.push_str("unsupported escape '\\")
+    if ch >= 32u8 && ch <= 126u8 {
+        b.push_byte(ch)
+    } else {
+        b.push_byte(63u8)
+    }
+    b.push_str("'")
+    b.to_str() ?? "unsupported escape"
+}
+
+priv fn escape_ranges(ch: u8) -> Result<Vec<CharRange>, str> {
     let rs: Vec<CharRange> = []
     if ch == 100u8 {
         // \d
@@ -85,7 +110,7 @@ priv fn escape_ranges(ch: u8) -> Vec<CharRange> {
     } else if ch == 68u8 {
         // \D
         add_range(mut rs, 48u8, 57u8)
-        return negate_ranges(rs.view_of())
+        return .Ok(negate_ranges(rs.view_of()))
     } else if ch == 119u8 {
         // \w
         add_range(mut rs, 48u8, 57u8)
@@ -98,7 +123,7 @@ priv fn escape_ranges(ch: u8) -> Vec<CharRange> {
         add_range(mut rs, 65u8, 90u8)
         add_range(mut rs, 95u8, 95u8)
         add_range(mut rs, 97u8, 122u8)
-        return negate_ranges(rs.view_of())
+        return .Ok(negate_ranges(rs.view_of()))
     } else if ch == 115u8 {
         // \s
         add_range(mut rs, 9u8, 13u8)
@@ -107,18 +132,19 @@ priv fn escape_ranges(ch: u8) -> Vec<CharRange> {
         // \S
         add_range(mut rs, 9u8, 13u8)
         add_range(mut rs, 32u8, 32u8)
-        return negate_ranges(rs.view_of())
+        return .Ok(negate_ranges(rs.view_of()))
     } else if ch == 110u8 {
         add_range(mut rs, 10u8, 10u8)
     } else if ch == 114u8 {
         add_range(mut rs, 13u8, 13u8)
     } else if ch == 116u8 {
         add_range(mut rs, 9u8, 9u8)
+    } else if is_ascii_alnum(ch) || ch > 127u8 {
+        return .Err(escape_err(ch))
     } else {
-        let clamped = if ch <= 127u8 { ch } else { 63u8 }
-        add_range(mut rs, clamped, clamped)
+        add_range(mut rs, ch, ch)
     }
-    rs
+    .Ok(rs)
 }
 
 priv fn parse_class(mut p: Parser) -> Result<u64, str> {
@@ -148,13 +174,26 @@ priv fn parse_class(mut p: Parser) -> Result<u64, str> {
             let esc = p.src.byte(p.pos)
             p.pos += 1u64
             if esc == 100u8 || esc == 68u8 || esc == 119u8 || esc == 87u8 || esc == 115u8 || esc == 83u8 {
-                let er = escape_ranges(esc)
+                let er = match escape_ranges(esc) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
                 for k in 0u64..er.len() {
                     rs.push(er[k])
                 }
                 continue
             }
-            lo = if esc == 110u8 { 10u8 } else if esc == 114u8 { 13u8 } else if esc == 116u8 { 9u8 } else { esc }
+            lo = if esc == 110u8 {
+                10u8
+            } else if esc == 114u8 {
+                13u8
+            } else if esc == 116u8 {
+                9u8
+            } else if is_ascii_alnum(esc) || esc > 127u8 {
+                return .Err(escape_err(esc))
+            } else {
+                esc
+            }
         } else {
             p.pos += 1u64
         }
@@ -167,7 +206,17 @@ priv fn parse_class(mut p: Parser) -> Result<u64, str> {
                     return .Err("unterminated range escape")
                 }
                 let hesc = p.src.byte(p.pos)
-                hi = if hesc == 110u8 { 10u8 } else if hesc == 114u8 { 13u8 } else if hesc == 116u8 { 9u8 } else { hesc }
+                hi = if hesc == 110u8 {
+                    10u8
+                } else if hesc == 114u8 {
+                    13u8
+                } else if hesc == 116u8 {
+                    9u8
+                } else if is_ascii_alnum(hesc) || hesc > 127u8 {
+                    return .Err(escape_err(hesc))
+                } else {
+                    hesc
+                }
             }
             p.pos += 1u64
             if hi < lo {
@@ -236,7 +285,11 @@ priv fn parse_atom(mut p: Parser) -> Result<u64, str> {
         }
         let esc = p.src.byte(p.pos)
         p.pos += 1u64
-        return push_node(mut p, AstNode { kind: 1u8, a: 0u64, b: 0u64, min_rep: 1u64, max_rep: 1u64, ranges: escape_ranges(esc) })
+        let er = match escape_ranges(esc) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        return push_node(mut p, AstNode { kind: 1u8, a: 0u64, b: 0u64, min_rep: 1u64, max_rep: 1u64, ranges: er })
     }
     if b == 42u8 || b == 43u8 || b == 63u8 {
         return .Err("nothing to repeat before quantifier")
@@ -248,15 +301,18 @@ priv fn parse_atom(mut p: Parser) -> Result<u64, str> {
     push_node(mut p, AstNode { kind: 1u8, a: 0u64, b: 0u64, min_rep: 1u64, max_rep: 1u64, ranges: rs })
 }
 
-priv fn parse_small_num(p_src: str, mut pos: u64) -> Option<u64> {
+priv fn parse_small_num(p_src: str, mut pos: u64) -> Result<Option<u64>, str> {
     let n = p_src.len()
     let start = pos
     let val: u64 = 0u64
+    let overflow = false
     while pos < n {
         let b = p_src.byte(pos)
         if b >= 48u8 && b <= 57u8 {
-            if val < 1000u64 {
+            if val <= MAX_QUANT_BOUND {
                 val = val * 10u64 + (b - 48u8).to_u64()
+            } else {
+                overflow = true
             }
             pos += 1u64
         } else {
@@ -264,9 +320,12 @@ priv fn parse_small_num(p_src: str, mut pos: u64) -> Option<u64> {
         }
     }
     if pos == start {
-        return .None
+        return .Ok(.None)
     }
-    .Some(val)
+    if overflow || val > MAX_QUANT_BOUND {
+        return .Err("quantifier bound exceeds maximum of 128")
+    }
+    .Ok(.Some(val))
 }
 
 priv fn parse_quant(mut p: Parser) -> Result<u64, str> {
@@ -307,7 +366,10 @@ priv fn parse_quant(mut p: Parser) -> Result<u64, str> {
         } else if b == 123u8 {
             let saved = p.pos
             p.pos += 1u64
-            let min_opt = parse_small_num(p.src, mut p.pos)
+            let min_opt = match parse_small_num(p.src, mut p.pos) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
             if min_opt is .Some(mn) {
                 let mx = mn
                 if p.pos < n && p.src.byte(p.pos) == 44u8 {
@@ -315,9 +377,12 @@ priv fn parse_quant(mut p: Parser) -> Result<u64, str> {
                     if p.pos < n && p.src.byte(p.pos) == 125u8 {
                         mx = UNBOUNDED
                     } else {
-                        let mx_opt = parse_small_num(p.src, mut p.pos)
+                        let mx_opt = match parse_small_num(p.src, mut p.pos) {
+                            .Ok(v) => v
+                            .Err(e) => return .Err(e)
+                        }
                         if mx_opt is .Some(mv) {
-                            mx = if mv > 32u64 { 32u64 } else { mv }
+                            mx = mv
                         } else {
                             p.pos = saved
                             break
@@ -329,12 +394,10 @@ priv fn parse_quant(mut p: Parser) -> Result<u64, str> {
                     if p.pos < n && p.src.byte(p.pos) == 63u8 {
                         p.pos += 1u64
                     }
-                    let mn_c = if mn > 32u64 { 32u64 } else { mn }
                     if mx != UNBOUNDED && mx < mn {
                         return .Err("invalid quantifier range: min > max")
                     }
-                    let mx_c = mx
-                    atom = match push_node(mut p, AstNode { kind: 4u8, a: atom, b: 0u64, min_rep: mn_c, max_rep: mx_c, ranges: [] }) {
+                    atom = match push_node(mut p, AstNode { kind: 4u8, a: atom, b: 0u64, min_rep: mn, max_rep: mx, ranges: [] }) {
                         .Ok(id) => id
                         .Err(e) => return .Err(e)
                     }
@@ -488,19 +551,64 @@ priv fn compile_node(nodes: [AstNode], id: u64, mut nfa: Nfa) -> Result<(u64, u6
         nfa.eps[e2].push(e)
         return .Ok((s, e))
     }
-    // kind == 4: repeat
+    // kind == 4: repeat (compact single-state chaining for single charset atoms)
+    let child_nd = nodes[nd.a].clone()
+    if child_nd.kind == 1u8 && nd.max_rep != UNBOUNDED {
+        let cur_s = match new_state(mut nfa) {
+            .Ok(v) => v
+            .Err(err) => return .Err(err)
+        }
+        let cur_e = cur_s
+        for _i in 0u64..nd.min_rep {
+            let nxt = match new_state(mut nfa) {
+                .Ok(v) => v
+                .Err(err) => return .Err(err)
+            }
+            for ri in 0u64..child_nd.ranges.len() {
+                let r = child_nd.ranges[ri]
+                nfa.trans[cur_e].push(NfaTrans { lo: r.lo, hi: r.hi, dst: nxt })
+            }
+            cur_e = nxt
+        }
+        let extra = nd.max_rep - nd.min_rep
+        for _i in 0u64..extra {
+            let nxt = match new_state(mut nfa) {
+                .Ok(v) => v
+                .Err(err) => return .Err(err)
+            }
+            for ri in 0u64..child_nd.ranges.len() {
+                let r = child_nd.ranges[ri]
+                nfa.trans[cur_e].push(NfaTrans { lo: r.lo, hi: r.hi, dst: nxt })
+            }
+            nfa.eps[cur_e].push(nxt)
+            cur_e = nxt
+        }
+        return .Ok((cur_s, cur_e))
+    }
     let cur_s = match new_state(mut nfa) {
         .Ok(v) => v
         .Err(err) => return .Err(err)
     }
     let cur_e = cur_s
     for _i in 0u64..nd.min_rep {
-        let (ns, ne) = match compile_node(nodes, nd.a, mut nfa) {
-            .Ok(v) => v
-            .Err(err) => return .Err(err)
+        if child_nd.kind == 1u8 {
+            let nxt = match new_state(mut nfa) {
+                .Ok(v) => v
+                .Err(err) => return .Err(err)
+            }
+            for ri in 0u64..child_nd.ranges.len() {
+                let r = child_nd.ranges[ri]
+                nfa.trans[cur_e].push(NfaTrans { lo: r.lo, hi: r.hi, dst: nxt })
+            }
+            cur_e = nxt
+        } else {
+            let (ns, ne) = match compile_node(nodes, nd.a, mut nfa) {
+                .Ok(v) => v
+                .Err(err) => return .Err(err)
+            }
+            nfa.eps[cur_e].push(ns)
+            cur_e = ne
         }
-        nfa.eps[cur_e].push(ns)
-        cur_e = ne
     }
     if nd.max_rep == UNBOUNDED {
         let ls = match new_state(mut nfa) {
@@ -889,11 +997,11 @@ priv fn bfs_word(nfa: Nfa, reps: [u8], start_state: u64, target_state: u64, requ
         q_word.push("")
     }
 
-    while head < q_state.len() && q_state.len() < 512u64 {
+    while head < q_state.len() && q_state.len() < MAX_BFS_QUEUE {
         let u = q_state[head]
         let w = q_word[head].clone()
         head += 1u64
-        if w.len() >= 16u64 {
+        if w.len() >= MAX_BFS_LEN {
             continue
         }
         for r in 0u64..reps.len() {
@@ -908,7 +1016,7 @@ priv fn bfs_word(nfa: Nfa, reps: [u8], start_state: u64, target_state: u64, requ
                 if nxt == target_state || eps_closure_one(nfa, nxt).contains(target_state) {
                     return .Some(ws)
                 }
-                if !visited[nxt] {
+                if !visited[nxt] && q_state.len() < MAX_BFS_QUEUE {
                     visited[nxt] = true
                     q_state.push(nxt)
                     q_word.push(ws)
@@ -957,11 +1065,12 @@ priv fn is_printable_ascii(b: u8) -> bool {
 }
 
 /// Searches for a shortest bridging word from `p` to `q` whose bytes all self-loop on `p`.
-priv fn bfs_overlap_bridge(nfa: Nfa, reps: [u8], p: u64, q: u64, sym: u8) -> Option<str> {
+/// Returns `(word_opt, hit_limit)`.
+priv fn bfs_overlap_bridge(nfa: Nfa, reps: [u8], p: u64, q: u64, sym: u8) -> (Option<str>, bool) {
     let n = nfa.eps.len()
     let cl = eps_closure_one(nfa, p)
     if cl.contains(q) {
-        return .Some("")
+        return (.Some(""), false)
     }
     // Single-step check with `sym` first for minimal clean witness
     let s1 = step_symbol_counts(nfa, p, sym)
@@ -970,7 +1079,7 @@ priv fn bfs_overlap_bridge(nfa: Nfa, reps: [u8], p: u64, q: u64, sym: u8) -> Opt
         if nxt == q {
             let wb = std.bytes.Bytes.with_capacity(1u64)
             wb.push_byte(sym)
-            return .Some(wb.to_str() ?? "a")
+            return (.Some(wb.to_str() ?? "a"), false)
         }
     }
     let visited: Vec<bool> = Vec.filled(n, false)
@@ -978,11 +1087,13 @@ priv fn bfs_overlap_bridge(nfa: Nfa, reps: [u8], p: u64, q: u64, sym: u8) -> Opt
     let q_state: Vec<u64> = [p]
     let q_word: Vec<str> = [""]
     let head: u64 = 0u64
-    while head < q_state.len() && q_state.len() < 128u64 {
+    let hit_limit = false
+    while head < q_state.len() {
         let u = q_state[head]
         let w = q_word[head].clone()
         head += 1u64
-        if w.len() >= 6u64 {
+        if w.len() >= MAX_BRIDGE_LEN {
+            hit_limit = true
             continue
         }
         for r in 0u64..reps.len() {
@@ -1008,17 +1119,21 @@ priv fn bfs_overlap_bridge(nfa: Nfa, reps: [u8], p: u64, q: u64, sym: u8) -> Opt
                 wb.push_byte(b)
                 let ws = wb.to_str() ?? "a"
                 if nxt == q {
-                    return .Some(ws)
+                    return (.Some(ws), false)
                 }
                 if !visited[nxt] {
-                    visited[nxt] = true
-                    q_state.push(nxt)
-                    q_word.push(ws)
+                    if q_state.len() >= MAX_BRIDGE_QUEUE {
+                        hit_limit = true
+                    } else {
+                        visited[nxt] = true
+                        q_state.push(nxt)
+                        q_word.push(ws)
+                    }
                 }
             }
         }
     }
-    .None
+    (.None, hit_limit)
 }
 
 /// Complete ReDoS & equivalence analysis output.
@@ -1026,6 +1141,8 @@ priv fn bfs_overlap_bridge(nfa: Nfa, reps: [u8], p: u64, q: u64, sym: u8) -> Opt
 pub struct RedosResult {
     pub ok: bool,
     pub error: str,
+    pub status: str,
+    pub inconclusive: bool,
     pub pattern: str,
     pub vulnerable: bool,
     pub ambiguity: str,
@@ -1040,6 +1157,58 @@ pub struct RedosResult {
     pub relation: str,
     pub diff_a_minus_b: str,
     pub diff_b_minus_a: str,
+}
+
+priv fn redos_error(pattern: str, msg: str, nfa_states: u64) -> RedosResult {
+    RedosResult {
+        ok: false,
+        error: msg.clone(),
+        status: "error",
+        inconclusive: false,
+        pattern: pattern.clone(),
+        vulnerable: false,
+        ambiguity: "none",
+        complexity: "",
+        prefix: "",
+        pump: "",
+        suffix: "",
+        witness: "",
+        witness_paths: 0u64,
+        nfa_states: nfa_states,
+        compare_done: false,
+        relation: "n/a",
+        diff_a_minus_b: "",
+        diff_b_minus_a: "",
+    }
+}
+
+/// Returns reverse reachability in `adj`: `can_reach[u]` is true iff `u` can reach `target` in >= 1 step.
+priv fn states_reaching_target(rev_adj: [Vec<u64>], target: u64) -> Vec<bool> {
+    let n = rev_adj.len()
+    let can: Vec<bool> = Vec.filled(n, false)
+    let q: Vec<u64> = []
+    let inc = rev_adj[target].view_of()
+    for i in 0u64..inc.len() {
+        let p = inc[i]
+        if !can[p] {
+            can[p] = true
+            q.push(p)
+        }
+    }
+    let h: u64 = 0u64
+    while h < q.len() {
+        let u = q[h]
+        h += 1u64
+        let preds = rev_adj[u].view_of()
+        for i in 0u64..preds.len() {
+            let p = preds[i]
+            if !can[p] {
+                can[p] = true
+                q.push(p)
+            }
+        }
+    }
+    can
 }
 
 priv fn repeat_str(s: str, count: u64) -> str {
@@ -1120,10 +1289,15 @@ priv fn state_cycles_on_word(nfa: Nfa, state: u64, word: str) -> bool {
     cur.contains(state)
 }
 
-/// Finds a shortest non-empty printable cycle word of length 2..3 back to `state`.
-priv fn find_short_cycle_word(nfa: Nfa, reps: [u8], state: u64) -> Option<str> {
+/// Finds a shortest non-empty printable cycle word of length 2..6 back to `state`.
+/// Only explores states in `can_reach_state` so non-cyclic downstream tails never trigger `hit_limit`.
+/// Returns `(word_opt, hit_limit)`.
+priv fn find_short_cycle_word(nfa: Nfa, reps: [u8], state: u64, can_reach_state: [bool]) -> (Option<str>, bool) {
+    let max_len: u64 = 6u64
+    let max_q: u64 = 256u64
     let q_st: Vec<u64> = []
     let q_w: Vec<str> = []
+    let hit_limit = false
     for r in 0u64..reps.len() {
         let b = reps[r]
         if !is_printable_ascii(b) {
@@ -1132,11 +1306,15 @@ priv fn find_short_cycle_word(nfa: Nfa, reps: [u8], state: u64) -> Option<str> {
         let hits = step_symbol_counts(nfa, state, b)
         for j in 0u64..hits.len() {
             let (nxt, _c) = hits[j]
-            if nxt != state && q_st.len() < 48u64 {
-                let wb = std.bytes.Bytes.with_capacity(1u64)
-                wb.push_byte(b)
-                q_st.push(nxt)
-                q_w.push(wb.to_str() ?? "a")
+            if nxt != state && can_reach_state[nxt] {
+                if q_st.len() >= max_q {
+                    hit_limit = true
+                } else {
+                    let wb = std.bytes.Bytes.with_capacity(1u64)
+                    wb.push_byte(b)
+                    q_st.push(nxt)
+                    q_w.push(wb.to_str() ?? "a")
+                }
             }
         }
     }
@@ -1145,7 +1323,8 @@ priv fn find_short_cycle_word(nfa: Nfa, reps: [u8], state: u64) -> Option<str> {
         let u = q_st[head]
         let w = q_w[head].clone()
         head += 1u64
-        if w.len() >= 3u64 {
+        if w.len() >= max_len {
+            hit_limit = true
             continue
         }
         for r in 0u64..reps.len() {
@@ -1161,16 +1340,23 @@ priv fn find_short_cycle_word(nfa: Nfa, reps: [u8], state: u64) -> Option<str> {
                 wb.push_byte(b)
                 let ws = wb.to_str() ?? "a"
                 if nxt == state {
-                    return .Some(ws)
+                    return (.Some(ws), false)
                 }
-                if w.len() < 2u64 && q_st.len() < 96u64 {
+                if !can_reach_state[nxt] {
+                    continue
+                }
+                if ws.len() >= max_len {
+                    hit_limit = true
+                } else if q_st.len() >= max_q {
+                    hit_limit = true
+                } else {
                     q_st.push(nxt)
                     q_w.push(ws)
                 }
             }
         }
     }
-    .None
+    (.None, hit_limit)
 }
 
 /// Checks if `p` can reach `q` after one or more complete repetitions of `word`.
@@ -1241,8 +1427,12 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
         }
     }
 
-    // Build direct epsilon-expanded edge table (u -> [(dst, sym, multi)])
+    // Build direct epsilon-expanded edge table (u -> [(dst, sym, multi)]) and reverse table
     let adj: Vec<Vec<(u64, u8, u64)>> = []
+    let rev_adj: Vec<Vec<u64>> = []
+    for _u in 0u64..n {
+        rev_adj.push([])
+    }
     for u in 0u64..n {
         let row: Vec<(u64, u8, u64)> = []
         if reach[u] {
@@ -1252,6 +1442,9 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
                 for j in 0u64..sts.len() {
                     let (v, c) = sts[j]
                     row.push((v, b, c))
+                    if !rev_adj[v].contains(u) {
+                        rev_adj[v].push(u)
+                    }
                 }
             }
         }
@@ -1260,7 +1453,10 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
 
     // 0. Epsilon-cycle EDA check: catches `(a|)*`, `(a?)*`, `(?:|a)*` (unbounded empty-string looping)
     if find_eps_cycle_state(nfa, reach.view_of()) is .Some(cyc_s) {
-        let prefix = bfs_word(nfa, reps, nfa.start, cyc_s, false) ?? ""
+        let prefix = match bfs_word(nfa, reps, nfa.start, cyc_s, false) {
+            .Some(w) => w
+            .None => return redos_error(pattern, "witness synthesis failed: unreachable epsilon-cycle state", n)
+        }
         let fail_b = pick_non_matching_byte(nfa, cyc_s)
         let sb = std.bytes.Bytes.with_capacity(1u64)
         sb.push_byte(fail_b)
@@ -1272,7 +1468,10 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
         } else {
             "$prefix${repeat_str(pump, 6u64)}$suffix"
         }
-        let tail = bfs_word(nfa, reps, cyc_s, nfa.accept, false) ?? ""
+        let tail = match bfs_word(nfa, reps, cyc_s, nfa.accept, false) {
+            .Some(w) => w
+            .None => return redos_error(pattern, "witness synthesis failed: epsilon-cycle state cannot reach accept", n)
+        }
         let check_w = if pump.is_empty() {
             "$prefix$tail"
         } else {
@@ -1285,6 +1484,8 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
         return RedosResult {
             ok: true,
             error: "",
+            status: "vulnerable",
+            inconclusive: false,
             pattern: pattern.clone(),
             vulnerable: true,
             ambiguity: "EDA",
@@ -1302,20 +1503,42 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
         }
     }
 
-    // 1. EDA Check: for each active state q, BFS over `(s1, s2, diverged)` starting from `(q, q, false)`
-    // looking for `(q, q, true)` on a non-empty word!
+    // Collect only cyclic active states (skip DAG prefix/suffix states cleanly without hitting limits)
+    let hit_limit = false
+    let limit_reason = ""
     let eda_found = false
     let eda_state: u64 = 0u64
     let eda_pump = ""
-    let max_active = if active_states.len() > 64u64 { 64u64 } else { active_states.len() }
+    let max_active = if active_states.len() > MAX_ACTIVE_STATES { MAX_ACTIVE_STATES } else { active_states.len() }
+    if active_states.len() > MAX_ACTIVE_STATES {
+        // Only mark inconclusive if an unexamined state beyond the cap participates in a cycle
+        for ai in MAX_ACTIVE_STATES..active_states.len() {
+            let u = active_states[ai]
+            let cr = states_reaching_target(rev_adj.view_of(), u)
+            if cr[u] {
+                hit_limit = true
+                limit_reason = "active-state cap exceeded"
+                break
+            }
+        }
+    }
+
+    // 1. EDA Check: for each cyclic active state q, BFS over `(s1, s2, diverged)` starting from `(q, q, false)`
+    // looking for `(q, q, true)` on a non-empty word!
     for ai in 0u64..max_active {
         let q = active_states[ai]
         if adj[q].len() == 0u64 {
             continue
         }
+        let can_reach_q = states_reaching_target(rev_adj.view_of(), q)
+        if !can_reach_q[q] {
+            continue
+        }
         // State index key = (s1 * n + s2) * 2 + div_bit
         let limit = n * n * 2u64
-        if limit > 131072u64 {
+        if limit > MAX_EDA_PRODUCT {
+            hit_limit = true
+            limit_reason = "product-graph state budget exceeded"
             continue
         }
         let seen: Vec<bool> = Vec.filled(limit, false)
@@ -1343,14 +1566,22 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
                     eda_pump = ws
                     break
                 }
+                if !can_reach_q[d1] || !can_reach_q[d2] {
+                    continue
+                }
                 let div_i: u64 = if is_div { 1u64 } else { 0u64 }
                 let key = (d1 * n + d2) * 2u64 + div_i
-                if !seen[key] && q_s1.len() < 400u64 {
-                    seen[key] = true
-                    q_s1.push(d1)
-                    q_s2.push(d2)
-                    q_div.push(is_div)
-                    q_w.push(ws)
+                if !seen[key] {
+                    if q_s1.len() >= MAX_EDA_QUEUE {
+                        hit_limit = true
+                        limit_reason = "product-graph queue cap exceeded"
+                    } else {
+                        seen[key] = true
+                        q_s1.push(d1)
+                        q_s2.push(d2)
+                        q_div.push(is_div)
+                        q_w.push(ws)
+                    }
                 }
             }
             if eda_found {
@@ -1364,7 +1595,9 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
             let dv = q_div[hd]
             let w = q_w[hd].clone()
             hd += 1u64
-            if w.len() >= 6u64 {
+            if w.len() >= MAX_EDA_PUMP_LEN {
+                hit_limit = true
+                limit_reason = "pump-word length cap exceeded"
                 continue
             }
             let r1 = adj[s1].view_of()
@@ -1387,14 +1620,22 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
                         eda_pump = ws
                         break
                     }
+                    if !can_reach_q[d1] || !can_reach_q[d2] {
+                        continue
+                    }
                     let div_i: u64 = if ndiv { 1u64 } else { 0u64 }
                     let key = (d1 * n + d2) * 2u64 + div_i
-                    if !seen[key] && q_s1.len() < 400u64 {
-                        seen[key] = true
-                        q_s1.push(d1)
-                        q_s2.push(d2)
-                        q_div.push(ndiv)
-                        q_w.push(ws)
+                    if !seen[key] {
+                        if q_s1.len() >= MAX_EDA_QUEUE {
+                            hit_limit = true
+                            limit_reason = "product-graph queue cap exceeded"
+                        } else {
+                            seen[key] = true
+                            q_s1.push(d1)
+                            q_s2.push(d2)
+                            q_div.push(ndiv)
+                            q_w.push(ws)
+                        }
                     }
                 }
                 if eda_found {
@@ -1408,18 +1649,29 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
     }
 
     if eda_found {
-        let prefix = bfs_word(nfa, reps, nfa.start, eda_state, false) ?? ""
+        let prefix = match bfs_word(nfa, reps, nfa.start, eda_state, false) {
+            .Some(w) => w
+            .None => return redos_error(pattern, "witness synthesis failed: prefix exceeds BFS limit", n)
+        }
         let fail_b = pick_non_matching_byte(nfa, eda_state)
         let sb = std.bytes.Bytes.with_capacity(1u64)
         sb.push_byte(fail_b)
         let suffix = sb.to_str() ?? "!"
         let witness = "$prefix${repeat_str(eda_pump, 6u64)}$suffix"
-        let tail = bfs_word(nfa, reps, eda_state, nfa.accept, false) ?? ""
+        let tail = match bfs_word(nfa, reps, eda_state, nfa.accept, false) {
+            .Some(w) => w
+            .None => return redos_error(pattern, "witness synthesis failed: suffix path to accept exceeds BFS limit", n)
+        }
         let check_w = "$prefix${repeat_str(eda_pump, 5u64)}$tail"
         let paths = count_paths_nfa(nfa, check_w, 100000u64)
+        if paths < 2u64 {
+            return redos_error(pattern, "witness verification failed: synthesized witness did not exhibit ambiguous paths", n)
+        }
         return RedosResult {
             ok: true,
             error: "",
+            status: "vulnerable",
+            inconclusive: false,
             pattern: pattern.clone(),
             vulnerable: true,
             ambiguity: "EDA",
@@ -1478,7 +1730,12 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
             for k in 0u64..psyms.len() {
                 let sym = psyms[k]
                 if self_syms[q].contains(sym) {
-                    if bfs_overlap_bridge(nfa, reps, p, q, sym) is .Some(mid) {
+                    let (bridge_opt, bridge_limited) = bfs_overlap_bridge(nfa, reps, p, q, sym)
+                    if bridge_limited {
+                        hit_limit = true
+                        limit_reason = "IDA overlap bridge cap exceeded"
+                    }
+                    if bridge_opt is .Some(mid) {
                         if mid.is_empty() || state_loops_on_word(nfa, p, mid) {
                             let prefer = !ida_found || (!is_printable_ascii(ida_sym) && is_printable_ascii(sym))
                             if prefer {
@@ -1505,7 +1762,10 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
     }
 
     if ida_found {
-        let prefix = bfs_word(nfa, reps, nfa.start, ida_p, false) ?? ""
+        let prefix = match bfs_word(nfa, reps, nfa.start, ida_p, false) {
+            .Some(w) => w
+            .None => return redos_error(pattern, "witness synthesis failed: IDA prefix exceeds BFS limit", n)
+        }
         let pb = std.bytes.Bytes.with_capacity(1u64)
         pb.push_byte(ida_sym)
         let pump = pb.to_str() ?? "a"
@@ -1514,7 +1774,10 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
         sb.push_byte(fail_b)
         let suffix = sb.to_str() ?? "!"
         let witness = "$prefix${repeat_str(pump, 6u64)}$ida_mid${repeat_str(pump, 6u64)}$suffix"
-        let tail = bfs_word(nfa, reps, ida_q, nfa.accept, false) ?? ""
+        let tail = match bfs_word(nfa, reps, ida_q, nfa.accept, false) {
+            .Some(w) => w
+            .None => return redos_error(pattern, "witness synthesis failed: IDA suffix path to accept exceeds BFS limit", n)
+        }
         let check_w = "$prefix${repeat_str(pump, 4u64)}$ida_mid${repeat_str(pump, 4u64)}$tail"
         let paths = count_paths_nfa(nfa, check_w, 10000u64)
         // If `pump` differs from a bridge char (e.g. `.*a.*a` picking `0` with bridge `a0`),
@@ -1537,9 +1800,14 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
                 }
             }
         }
+        if paths < 2u64 {
+            return redos_error(pattern, "witness verification failed: IDA witness did not exhibit ambiguous paths", n)
+        }
         return RedosResult {
             ok: true,
             error: "",
+            status: "vulnerable",
+            inconclusive: false,
             pattern: pattern.clone(),
             vulnerable: true,
             ambiguity: "IDA",
@@ -1557,28 +1825,62 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
         }
     }
 
-    // 2b. Multi-char IDA Check (e.g. `(ab)+.*(ab)+`): short cycle word of len 2..3 shared by distinct reachable states
+    // 2b. Multi-char IDA Check (e.g. `(ab)+.*(ab)+`, `(abcd)+.*(abcd)+`):
+    // Only inspect state `p` when at least one distinct cyclic active state `q != p` is reachable from `p`.
+    let is_cyclic: Vec<bool> = Vec.filled(max_active, false)
+    let reach_cache: Vec<Vec<bool>> = []
     for i in 0u64..max_active {
+        let st = active_states[i]
+        let cr = states_reaching_target(rev_adj.view_of(), st)
+        is_cyclic[i] = cr[st]
+        reach_cache.push(cr)
+    }
+    for i in 0u64..max_active {
+        if !is_cyclic[i] {
+            continue
+        }
         let p = active_states[i]
-        if find_short_cycle_word(nfa, reps, p) is .Some(cw) {
+        let has_other_reachable_cycle = for j in 0u64..max_active {
+            if i != j && is_cyclic[j] && reach_cache[j][p] && !reach_cache[i][active_states[j]] {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_other_reachable_cycle {
+            continue
+        }
+        let (cw_opt, cw_limited) = find_short_cycle_word(nfa, reps, p, reach_cache[i].view_of())
+        if cw_opt is .Some(cw) {
             for j in 0u64..max_active {
                 if i == j {
                     continue
                 }
                 let q = active_states[j]
                 if state_cycles_on_word(nfa, q, cw) && word_reaches_state(nfa, p, q, cw) {
-                    let prefix = bfs_word(nfa, reps, nfa.start, p, false) ?? ""
+                    let prefix = match bfs_word(nfa, reps, nfa.start, p, false) {
+                        .Some(w) => w
+                        .None => return redos_error(pattern, "witness synthesis failed: multi-char IDA prefix exceeds BFS limit", n)
+                    }
                     let fail_b = pick_non_matching_byte(nfa, q)
                     let sb = std.bytes.Bytes.with_capacity(1u64)
                     sb.push_byte(fail_b)
                     let suffix = sb.to_str() ?? "!"
                     let witness = "$prefix${repeat_str(cw, 6u64)}$suffix"
-                    let tail = bfs_word(nfa, reps, q, nfa.accept, false) ?? ""
+                    let tail = match bfs_word(nfa, reps, q, nfa.accept, false) {
+                        .Some(w) => w
+                        .None => return redos_error(pattern, "witness synthesis failed: multi-char IDA suffix path to accept exceeds BFS limit", n)
+                    }
                     let check_w = "$prefix${repeat_str(cw, 6u64)}$tail"
                     let paths = count_paths_nfa(nfa, check_w, 10000u64)
+                    if paths < 2u64 {
+                        return redos_error(pattern, "witness verification failed: multi-char IDA witness did not exhibit ambiguous paths", n)
+                    }
                     return RedosResult {
                         ok: true,
                         error: "",
+                        status: "vulnerable",
+                        inconclusive: false,
                         pattern: pattern.clone(),
                         vulnerable: true,
                         ambiguity: "IDA",
@@ -1596,12 +1898,41 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
                     }
                 }
             }
+        } else if cw_limited {
+            hit_limit = true
+            limit_reason = "multi-char IDA cycle cap exceeded"
+        }
+    }
+
+    if hit_limit {
+        let reason_txt = if limit_reason.is_empty() { "analysis limit reached" } else { limit_reason }
+        return RedosResult {
+            ok: true,
+            error: "",
+            status: "inconclusive",
+            inconclusive: true,
+            pattern: pattern.clone(),
+            vulnerable: false,
+            ambiguity: "inconclusive",
+            complexity: "inconclusive ($reason_txt)",
+            prefix: "",
+            pump: "",
+            suffix: "",
+            witness: "",
+            witness_paths: 0u64,
+            nfa_states: n,
+            compare_done: false,
+            relation: "n/a",
+            diff_a_minus_b: "",
+            diff_b_minus_a: "",
         }
     }
 
     RedosResult {
         ok: true,
         error: "",
+        status: "safe",
+        inconclusive: false,
         pattern: pattern.clone(),
         vulnerable: false,
         ambiguity: "none",
@@ -1734,21 +2065,11 @@ priv fn check_equivalence(nfa1: Nfa, nfa2: Nfa) -> (str, str, str) {
 /// Analyzes regex pattern (and optional second pattern for DFA subset/equivalence check).
 pub fn analyze_patterns(pattern: str, compare_to: str) -> RedosResult {
     if pattern.is_empty() {
-        return RedosResult {
-            ok: false, error: "empty regex pattern", pattern: "", vulnerable: false,
-            ambiguity: "none", complexity: "", prefix: "", pump: "", suffix: "",
-            witness: "", witness_paths: 0u64, nfa_states: 0u64, compare_done: false,
-            relation: "n/a", diff_a_minus_b: "", diff_b_minus_a: "",
-        }
+        return redos_error("", "empty regex pattern", 0u64)
     }
     let nfa = match compile_regex(pattern) {
         .Ok(v) => v
-        .Err(e) => return RedosResult {
-            ok: false, error: e, pattern: pattern.clone(), vulnerable: false,
-            ambiguity: "none", complexity: "", prefix: "", pump: "", suffix: "",
-            witness: "", witness_paths: 0u64, nfa_states: 0u64, compare_done: false,
-            relation: "n/a", diff_a_minus_b: "", diff_b_minus_a: "",
-        }
+        .Err(e) => return redos_error(pattern, e, 0u64)
     }
     let dummy_nfa = Nfa { start: 0u64, accept: 0u64, eps: [], trans: [], anchor_start: false, anchor_end: false }
     let reps = eq_class_reps(nfa, false, dummy_nfa)
@@ -1758,7 +2079,7 @@ pub fn analyze_patterns(pattern: str, compare_to: str) -> RedosResult {
         let nfa2 = match compile_regex(compare_to) {
             .Ok(v) => v
             .Err(e) => return RedosResult {
-                ok: false, error: "compareTo: $e", pattern: pattern.clone(), vulnerable: res.vulnerable,
+                ok: false, error: "compareTo: $e", status: "error", inconclusive: false, pattern: pattern.clone(), vulnerable: res.vulnerable,
                 ambiguity: res.ambiguity, complexity: res.complexity, prefix: res.prefix,
                 pump: res.pump, suffix: res.suffix, witness: res.witness,
                 witness_paths: res.witness_paths, nfa_states: res.nfa_states,
@@ -1824,20 +2145,19 @@ pub fn analyze_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
     let parsed = parse_input(input)
     let res = match parsed {
         .Ok((pat, cmp)) => analyze_patterns(pat, cmp)
-        .Err(msg) => RedosResult {
-            ok: false, error: msg, pattern: "", vulnerable: false,
-            ambiguity: "none", complexity: "", prefix: "", pump: "", suffix: "",
-            witness: "", witness_paths: 0u64, nfa_states: 0u64, compare_done: false,
-            relation: "n/a", diff_a_minus_b: "", diff_b_minus_a: "",
-        }
+        .Err(msg) => redos_error("", msg, 0u64)
     }
     if !res.ok {
-        out.push_str("{\"ok\":false,\"error\":")
+        out.push_str("{\"ok\":false,\"status\":\"error\",\"inconclusive\":false,\"error\":")
         std.json.push_str(mut out, res.error)
         out.push_str("}")
         return
     }
-    out.push_str("{\"ok\":true,\"pattern\":")
+    out.push_str("{\"ok\":true,\"status\":")
+    std.json.push_str(mut out, res.status)
+    out.push_str(",\"inconclusive\":")
+    out.push_str(if res.inconclusive { "true" } else { "false" })
+    out.push_str(",\"pattern\":")
     std.json.push_str(mut out, res.pattern)
     out.push_str(",\"vulnerable\":")
     out.push_str(if res.vulnerable { "true" } else { "false" })

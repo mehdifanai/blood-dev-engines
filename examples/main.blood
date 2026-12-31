@@ -31,6 +31,19 @@ pub fn main() -> u8 {
             return 2u8
         }
         let cmd = args[0u64]
+        if cmd == "--help" || cmd == "-h" || cmd == "help" {
+            print_usage()
+            return 0u8
+        }
+        let is_known = cmd == "dagre" || cmd == "gha" || cmd == "redos" || cmd == "pubgrub" || cmd == "wasm-audit" || cmd == "doctor"
+        if !is_known {
+            print_usage()
+            return 2u8
+        }
+        if args.len() >= 2u64 && (args[1u64] == "--help" || args[1u64] == "-h") {
+            print_usage()
+            return 0u8
+        }
         let file_arg: Option<str> = if args.len() >= 2u64 {
             .Some(args[1u64].clone())
         } else {

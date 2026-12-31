@@ -83,6 +83,29 @@ test "doctor_handles_comments_backslashes_missing_at_multiline_and_run_blocks" {
     assert(doc005_count == 1u64)
 }
 
+test "doctor_doc004_accepts_trailing_comma_and_line_comment" {
+    let ws_comma = "Workspace {\n  members: [\"pkg/*\", \"examples\"],\n  toolchain: \"0.0.28\",\n}\n"
+    let r1 = audit_workspace(ws_comma, "0.0.28", [], [], [], [])
+    assert(r1.ok && r1.detected_toolchain == "0.0.28" && !has_rule(r1, "DOC004"))
+
+    let ws_comment = "Workspace {\n  members: [\"pkg/*\", \"examples\"]\n  toolchain: \"0.0.28\" // pinned release\n}\n"
+    let r2 = audit_workspace(ws_comment, "0.0.28", [], [], [], [])
+    assert(r2.ok && r2.detected_toolchain == "0.0.28" && !has_rule(r2, "DOC004"))
+
+    let ws_both = "Workspace {\n  members: [\"pkg/*\", \"examples\"],\n  toolchain: \"0.0.28\", // pinned\n}\n"
+    let r3 = audit_workspace(ws_both, "0.0.28", [], [], [], [])
+    assert(r3.ok && r3.detected_toolchain == "0.0.28" && !has_rule(r3, "DOC004"))
+
+    let ws_mismatch = "Workspace {\n  members: [\"pkg/*\", \"examples\"],\n  toolchain: \"0.0.25\", // old\n}\n"
+    let r4 = audit_workspace(ws_mismatch, "0.0.28", [], [], [], [])
+    assert(r4.ok && r4.detected_toolchain == "0.0.25" && has_rule(r4, "DOC004"))
+
+    // Sibling `uses:` right after `- run: |` must NOT be skipped as shell body
+    let wf_dash_uses = "name: CI\non: push\npermissions:\n  contents: read\njobs:\n  t:\n    steps:\n      - run: |\n          echo ok\n        uses: actions/checkout@v4\n"
+    let r5 = audit_workspace(ws_comma, "0.0.28", [], [FileEntry { path: ".github/workflows/ci.yml", content: wf_dash_uses }], [], [])
+    assert(r5.ok && has_rule(r5, "DOC005"))
+}
+
 test "verify_property_doctor_committed_wasm_always_blocked" {
     verify.property(.{ seed: 202666u64, trials: 40u64, name: "doctor_wasm_commit_detected" }) { mut t =>
         let dirs: Vec<str> = ["docs", "dist", "build", "pkg/core"]

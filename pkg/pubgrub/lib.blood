@@ -24,6 +24,15 @@ priv fn is_ascii_digits(s: str) -> bool {
     true
 }
 
+priv fn strip_leading_zeros(s: str) -> str {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i + 1u64 < n && s.byte(i) == 48u8 {
+        i += 1u64
+    }
+    s[i..n].clone()
+}
+
 priv fn cmp_pre_ident(a: str, b: str) -> i32 {
     if a == b {
         return 0i32
@@ -31,17 +40,19 @@ priv fn cmp_pre_ident(a: str, b: str) -> i32 {
     let a_num = is_ascii_digits(a)
     let b_num = is_ascii_digits(b)
     if a_num && b_num {
-        let au = std.num.parse_u64(a) catch {
-            std.Malformed { .. } => 0u64
-            std.Overflow { .. } => 0u64
+        let sa = strip_leading_zeros(a)
+        let sb = strip_leading_zeros(b)
+        if sa.len() != sb.len() {
+            return if sa.len() < sb.len() { -1i32 } else { 1i32 }
         }
-        let bu = std.num.parse_u64(b) catch {
-            std.Malformed { .. } => 0u64
-            std.Overflow { .. } => 0u64
+        for i in 0u64..sa.len() {
+            let ba = sa.byte(i)
+            let bb = sb.byte(i)
+            if ba != bb {
+                return if ba < bb { -1i32 } else { 1i32 }
+            }
         }
-        if au != bu {
-            return if au < bu { -1i32 } else { 1i32 }
-        }
+        return 0i32
     }
     if a_num && !b_num {
         return -1i32
@@ -91,7 +102,7 @@ pub fn cmp_semver(a: SemVer, b: SemVer) -> i32 {
             return c
         }
     }
-    if ap.len() < bp.len() { -1i32 } else { 1i32 }
+    if ap.len() < bp.len() { -1i32 } else if ap.len() > bp.len() { 1i32 } else { 0i32 }
 }
 
 pub fn format_semver(v: SemVer) -> str {
@@ -108,7 +119,7 @@ pub fn format_semver(v: SemVer) -> str {
     b.to_str() ?? "0.0.0"
 }
 
-pub fn parse_semver(s: str) -> Result<SemVer, str> {
+priv fn parse_semver_with_arity(s: str) -> Result<(SemVer, u64), str> {
     let t = s.trim()
     if t.starts_with("v") || t.starts_with("V") {
         t = t[1u64..t.len()].clone()
@@ -132,14 +143,15 @@ pub fn parse_semver(s: str) -> Result<SemVer, str> {
         pre = core[(di + 1u64)..core.len()].clone()
     }
     let parts = nums.split(".")
-    if parts.len() == 0u64 || parts.len() > 3u64 {
+    let arity = parts.len()
+    if arity == 0u64 || arity > 3u64 {
         return .Err("invalid semver '$s'")
     }
     let maj = std.num.parse_u64(parts[0u64]) catch {
         std.Malformed { .. } => return .Err("invalid major version in '$s'")
         std.Overflow { .. } => return .Err("overflow in major version '$s'")
     }
-    let min: u64 = if parts.len() >= 2u64 {
+    let min: u64 = if arity >= 2u64 {
         std.num.parse_u64(parts[1u64]) catch {
             std.Malformed { .. } => return .Err("invalid minor version in '$s'")
             std.Overflow { .. } => return .Err("overflow in minor version '$s'")
@@ -147,7 +159,7 @@ pub fn parse_semver(s: str) -> Result<SemVer, str> {
     } else {
         0u64
     }
-    let pat: u64 = if parts.len() >= 3u64 {
+    let pat: u64 = if arity >= 3u64 {
         std.num.parse_u64(parts[2u64]) catch {
             std.Malformed { .. } => return .Err("invalid patch version in '$s'")
             std.Overflow { .. } => return .Err("overflow in patch version '$s'")
@@ -155,7 +167,21 @@ pub fn parse_semver(s: str) -> Result<SemVer, str> {
     } else {
         0u64
     }
-    .Ok(SemVer { major: maj, minor: min, patch: pat, pre: pre })
+    .Ok((SemVer { major: maj, minor: min, patch: pat, pre: pre }, arity))
+}
+
+pub fn parse_semver(s: str) -> Result<SemVer, str> {
+    match parse_semver_with_arity(s) {
+        .Ok((v, _arity)) => .Ok(v)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn checked_inc_u64(x: u64, label: str) -> Result<u64, str> {
+    if x == std.u64.MAX {
+        return .Err("overflow computing upper bound for '$label'")
+    }
+    .Ok(x + 1u64)
 }
 
 /// Single contiguous interval over SemVer.
@@ -479,25 +505,49 @@ priv fn parse_atom_constraint(tok: str) -> Result<VersionSet, str> {
         return .Ok(vs_any())
     }
     if t.starts_with("^") {
-        let v = match parse_semver(t[1u64..t.len()]) {
+        let (v, arity) = match parse_semver_with_arity(t[1u64..t.len()]) {
             .Ok(x) => x
             .Err(e) => return .Err(e)
         }
-        let hi = if v.major > 0u64 {
-            SemVer { major: v.major + 1u64, minor: 0u64, patch: 0u64, pre: "" }
-        } else if v.minor > 0u64 {
-            SemVer { major: 0u64, minor: v.minor + 1u64, patch: 0u64, pre: "" }
+        let hi = if v.major > 0u64 || arity == 1u64 {
+            let nmaj = match checked_inc_u64(v.major, t) {
+                .Ok(val) => val
+                .Err(e) => return .Err(e)
+            }
+            SemVer { major: nmaj, minor: 0u64, patch: 0u64, pre: "0" }
+        } else if v.minor > 0u64 || arity == 2u64 {
+            let nmin = match checked_inc_u64(v.minor, t) {
+                .Ok(val) => val
+                .Err(e) => return .Err(e)
+            }
+            SemVer { major: 0u64, minor: nmin, patch: 0u64, pre: "0" }
         } else {
-            SemVer { major: 0u64, minor: 0u64, patch: v.patch + 1u64, pre: "" }
+            let npat = match checked_inc_u64(v.patch, t) {
+                .Ok(val) => val
+                .Err(e) => return .Err(e)
+            }
+            SemVer { major: 0u64, minor: 0u64, patch: npat, pre: "0" }
         }
         return .Ok(VersionSet { ranges: [Range { has_lo: true, lo: v, lo_inc: true, has_hi: true, hi: hi, hi_inc: false }] })
     }
     if t.starts_with("~") {
-        let v = match parse_semver(t[1u64..t.len()]) {
+        let (v, arity) = match parse_semver_with_arity(t[1u64..t.len()]) {
             .Ok(x) => x
             .Err(e) => return .Err(e)
         }
-        let hi = SemVer { major: v.major, minor: v.minor + 1u64, patch: 0u64, pre: "" }
+        let hi = if arity == 1u64 {
+            let nmaj = match checked_inc_u64(v.major, t) {
+                .Ok(val) => val
+                .Err(e) => return .Err(e)
+            }
+            SemVer { major: nmaj, minor: 0u64, patch: 0u64, pre: "0" }
+        } else {
+            let nmin = match checked_inc_u64(v.minor, t) {
+                .Ok(val) => val
+                .Err(e) => return .Err(e)
+            }
+            SemVer { major: v.major, minor: nmin, patch: 0u64, pre: "0" }
+        }
         return .Ok(VersionSet { ranges: [Range { has_lo: true, lo: v, lo_inc: true, has_hi: true, hi: hi, hi_inc: false }] })
     }
     if t.starts_with(">=") {
@@ -544,10 +594,14 @@ priv fn parse_atom_constraint(tok: str) -> Result<VersionSet, str> {
                 std.Malformed { .. } => return .Err("bad wildcard '$t'")
                 std.Overflow { .. } => return .Err("overflow '$t'")
             }
+            let nmaj = match checked_inc_u64(maj, t) {
+                .Ok(val) => val
+                .Err(e) => return .Err(e)
+            }
             return .Ok(VersionSet {
                 ranges: [Range {
                     has_lo: true, lo: SemVer { major: maj, minor: 0u64, patch: 0u64, pre: "" }, lo_inc: true,
-                    has_hi: true, hi: SemVer { major: maj + 1u64, minor: 0u64, patch: 0u64, pre: "" }, hi_inc: false,
+                    has_hi: true, hi: SemVer { major: nmaj, minor: 0u64, patch: 0u64, pre: "0" }, hi_inc: false,
                 }],
             })
         }
@@ -560,10 +614,14 @@ priv fn parse_atom_constraint(tok: str) -> Result<VersionSet, str> {
                 std.Malformed { .. } => return .Err("bad wildcard '$t'")
                 std.Overflow { .. } => return .Err("overflow '$t'")
             }
+            let nmin = match checked_inc_u64(min, t) {
+                .Ok(val) => val
+                .Err(e) => return .Err(e)
+            }
             return .Ok(VersionSet {
                 ranges: [Range {
                     has_lo: true, lo: SemVer { major: maj, minor: min, patch: 0u64, pre: "" }, lo_inc: true,
-                    has_hi: true, hi: SemVer { major: maj, minor: min + 1u64, patch: 0u64, pre: "" }, hi_inc: false,
+                    has_hi: true, hi: SemVer { major: maj, minor: nmin, patch: 0u64, pre: "0" }, hi_inc: false,
                 }],
             })
         }
@@ -718,6 +776,7 @@ pub struct ResolvedPkg {
 @derive(Show)
 pub struct SolveResult {
     pub ok: bool,
+    pub status: str,
     pub error: str,
     pub satisfiable: bool,
     pub solution: Vec<ResolvedPkg>,
@@ -1125,6 +1184,7 @@ pub fn solve(root: str, root_ver: SemVer) -> SolveResult needs { RegistryCap } {
             }
             return SolveResult {
                 ok: true,
+                status: "satisfiable",
                 error: "",
                 satisfiable: true,
                 solution: sol,
@@ -1207,16 +1267,25 @@ pub fn solve(root: str, root_ver: SemVer) -> SolveResult needs { RegistryCap } {
     let lines: Vec<str> = []
     if unsat_id is .Some(uid) {
         build_explanation(incomps.view_of(), uid, 0u64, mut lines)
-    } else {
-        lines.push("solver step budget exceeded")
+        let expl = std.text.join(lines, "\n")
+        return SolveResult {
+            ok: true,
+            status: "unsatisfiable",
+            error: "",
+            satisfiable: false,
+            solution: [],
+            explanation: expl,
+            steps: steps,
+            learned_count: learned_count,
+        }
     }
-    let expl = std.text.join(lines, "\n")
     SolveResult {
-        ok: true,
-        error: "",
+        ok: false,
+        status: "limit_exceeded",
+        error: "solver step budget exceeded",
         satisfiable: false,
         solution: [],
-        explanation: expl,
+        explanation: "solver step budget exceeded",
         steps: steps,
         learned_count: learned_count,
     }
@@ -1362,23 +1431,39 @@ pub fn solve_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
     let parsed = parse_solve_input(input)
     match parsed {
         .Err(msg) => {
-            out.push_str("{\"ok\":false,\"error\":")
+            out.push_str("{\"ok\":false,\"status\":\"error\",\"error\":")
             std.json.push_str(mut out, msg)
             out.push_str("}")
         }
         .Ok((root, rv, entries)) => {
             provide { InMemoryRegistryCap(entries) } {
                 let res = solve(root, rv)
+                if !res.ok {
+                    out.push_str("{\"ok\":false,\"status\":")
+                    std.json.push_str(mut out, res.status)
+                    out.push_str(",\"error\":")
+                    std.json.push_str(mut out, res.error)
+                    out.push_str(",\"satisfiable\":false,\"verified\":false,\"steps\":")
+                    out.push_u64(res.steps)
+                    out.push_str(",\"learnedCount\":")
+                    out.push_u64(res.learned_count)
+                    out.push_str(",\"solution\":{},\"explanation\":")
+                    std.json.push_str(mut out, res.explanation)
+                    out.push_str("}")
+                    return
+                }
                 let verified = if res.satisfiable {
                     verify_solution(root, rv, res.solution.view_of())
                 } else {
                     false
                 }
                 if res.satisfiable && !verified {
-                    out.push_str("{\"ok\":false,\"error\":\"internal solver soundness verification failed\"}")
+                    out.push_str("{\"ok\":false,\"status\":\"error\",\"error\":\"internal solver soundness verification failed\"}")
                     return
                 }
-                out.push_str("{\"ok\":true,\"satisfiable\":")
+                out.push_str("{\"ok\":true,\"status\":")
+                std.json.push_str(mut out, res.status)
+                out.push_str(",\"satisfiable\":")
                 out.push_str(if res.satisfiable { "true" } else { "false" })
                 out.push_str(",\"verified\":")
                 out.push_str(if verified { "true" } else { "false" })

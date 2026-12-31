@@ -105,6 +105,29 @@ test "dagre_rejects_malformed_and_dangling" {
     assert(layout_json("{\"nodes\":[],\"edges\":[]}").contains("\"ok\":true"))
 }
 
+test "dagre_deep_chain_5000_nodes_no_stack_overflow" {
+    let n: u64 = 5000u64
+    let nodes: Vec<NodeInput> = []
+    let edges: Vec<EdgeInput> = []
+    for i in 0u64..n {
+        let id = "n$i"
+        nodes.push(NodeInput { id: id.clone(), label: id, width: 60i64, height: 24i64 })
+        if i > 0u64 {
+            let prev = i - 1u64
+            edges.push(EdgeInput { from: "n$prev", to: "n$i", label: "" })
+        }
+    }
+    let res = layout_graph(default_options(), nodes.view_of(), edges.view_of())
+    assert(res.ok)
+    assert(res.nodes.len() == n)
+    assert(res.edges.len() == n - 1u64)
+    assert(res.layer_count == n)
+    assert(res.reversed_count == 0u64)
+    for i in 1u64..n {
+        assert(res.nodes[i - 1u64].y + res.nodes[i - 1u64].height <= res.nodes[i].y)
+    }
+}
+
 test "verify_property_dagre_geometric_invariants" {
     verify.property(.{ seed: 202611u64, trials: 100u64, name: "dagre_no_overlap_monotonic" }) { mut t =>
         let count = 2u64 + t.pick(8u64)

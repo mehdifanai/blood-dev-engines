@@ -13,12 +13,12 @@ node bench/verify_wasm.mjs .blood-db/blood_dev_engines.wasm
 
 | Metric | Value |
 | --- | ---: |
-| Raw `.wasm` | `323,886 B` (`316.3 KiB`) |
-| Gzip (`level 9`) | `133,253 B` (`130.1 KiB`) |
-| Brotli | `106,705 B` (`104.2 KiB`) |
+| Raw `.wasm` | `339,173 B` (`331.2 KiB`) |
+| Gzip (`level 9`) | `138,849 B` (`135.6 KiB`) |
+| Brotli | `111,110 B` (`108.5 KiB`) |
 | Host imports | `0` |
 | Exports | `11` (`6` engine entrypoints + `memory`, `blood_alloc`, `blood_free`, runtime metadata) |
-| Defined functions | `541` (`309,799 B` code section) |
+| Defined functions | `557` (`323,698 B` code section) |
 | Initial linear memory | `17` pages (`1.06 MiB`, no declared max — self-audit grade `B`, risk `10`) |
 
 ## Execution Medians (`bench_suite.mjs`, `iters=500`, `200` for ReDoS/PubGrub)

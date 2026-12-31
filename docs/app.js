@@ -264,7 +264,16 @@ const SAFE_SVG_ATTRS = new Set([
   "points",
 ]);
 
-function sanitizeSvgNode(node) {
+function collectLocalMarkerIds(root) {
+  const ids = new Set();
+  for (const marker of root.querySelectorAll("defs > marker[id]")) {
+    const id = marker.getAttribute("id") || "";
+    if (/^[A-Za-z0-9_-]+$/.test(id)) ids.add(id);
+  }
+  return ids;
+}
+
+function sanitizeSvgNode(node, allowedMarkers) {
   if (node.nodeType === Node.TEXT_NODE) {
     return document.createTextNode(node.nodeValue || "");
   }
@@ -275,12 +284,18 @@ function sanitizeSvgNode(node) {
   for (const attr of node.attributes) {
     const k = attr.name.toLowerCase();
     if (!SAFE_SVG_ATTRS.has(k)) continue;
-    const v = attr.value;
+    const v = attr.value.trim();
     if (/javascript:|data:/i.test(v)) continue;
+    if (k === "marker-end") {
+      const m = /^url\(#([A-Za-z0-9_-]+)\)$/.exec(v);
+      if (!m || !allowedMarkers.has(m[1])) continue;
+    } else if (/url\s*\(/i.test(v)) {
+      continue;
+    }
     el.setAttribute(attr.name, v);
   }
   for (const child of node.childNodes) {
-    const clean = sanitizeSvgNode(child);
+    const clean = sanitizeSvgNode(child, allowedMarkers);
     if (clean) el.appendChild(clean);
   }
   return el;
@@ -363,7 +378,8 @@ function renderResult(engineKey, parsed, dtUs) {
     const doc = parser.parseFromString(parsed.svg, "image/svg+xml");
     const root = doc.documentElement;
     if (root && root.tagName.toLowerCase() === "svg") {
-      const cleanSvg = sanitizeSvgNode(root);
+      const allowedMarkers = collectLocalMarkerIds(root);
+      const cleanSvg = sanitizeSvgNode(root, allowedMarkers);
       if (cleanSvg) {
         elSvgPreview.replaceChildren(cleanSvg);
         elSvgPreview.hidden = false;
@@ -378,14 +394,21 @@ function renderResult(engineKey, parsed, dtUs) {
     elSvgPreview.hidden = true;
   }
 
-  if (!parsed.ok) {
-    setStatus(elBadge, "Error", "err");
+  const isOk = engineKey === "gha" ? Boolean(parsed.properties?.ok) : Boolean(parsed.ok);
+  if (!isOk) {
+    const label = engineKey === "pubgrub" && parsed.status === "limit_exceeded" ? "Limit exceeded" : "Error";
+    setStatus(elBadge, label, "err");
   } else if (engineKey === "gha") {
-    const errN = parsed.summary?.error || 0;
-    const warnN = parsed.summary?.warning || 0;
+    const summary = parsed.properties?.summary || {};
+    const errN = summary.error || 0;
+    const warnN = summary.warning || 0;
     setStatus(elBadge, errN > 0 ? `${errN} errors` : warnN > 0 ? `${warnN} warnings` : "Clean", errN > 0 ? "err" : warnN > 0 ? "warn" : "ok");
   } else if (engineKey === "redos") {
-    setStatus(elBadge, parsed.vulnerable ? parsed.ambiguity : "Linear O(n)", parsed.vulnerable ? "err" : "ok");
+    if (parsed.inconclusive || parsed.status === "inconclusive") {
+      setStatus(elBadge, "Inconclusive", "warn");
+    } else {
+      setStatus(elBadge, parsed.vulnerable ? parsed.ambiguity : "Linear O(n)", parsed.vulnerable ? "err" : "ok");
+    }
   } else if (engineKey === "pubgrub") {
     setStatus(elBadge, parsed.satisfiable ? "Satisfiable" : "Unsatisfiable", parsed.satisfiable ? "ok" : "warn");
   } else if (engineKey === "wasm_audit") {

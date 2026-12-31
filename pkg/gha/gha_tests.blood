@@ -169,6 +169,77 @@ jobs:
     assert(r_env.findings.len() == 0u64)
 }
 
+test "gha_dash_run_block_env_isolation_flow_with_and_strict_sarif" {
+    // 1. Safe `- run: |` followed by sibling `env:` MUST produce 0 findings
+    let wf_safe_dash = """
+name: SafeDashRun
+on: push
+permissions:
+  contents: read
+jobs:
+  t:
+    steps:
+      - run: |
+          echo "$$TITLE"
+        env:
+          TITLE: $${{ github.event.issue.title }}
+"""
+    let r_safe = audit_workflow(wf_safe_dash, "safe_dash.yml")
+    assert(r_safe.ok && r_safe.findings.len() == 0u64)
+
+    // 2. Flow-style `with: { ref: "${{ github.event.pull_request.head.sha }}", persist-credentials: false }`
+    let wf_flow_with = """
+name: FlowWith
+on: pull_request_target
+permissions:
+  contents: read
+jobs:
+  t:
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { ref: "$${{ github.event.pull_request.head.sha }}", persist-credentials: false }
+"""
+    let r_fw = audit_workflow(wf_flow_with, "flow_with.yml")
+    assert(has_rule(r_fw, "GHA002"))
+    assert(!has_rule(r_fw, "GHA007"))
+
+    // 3. Unquoted flow-style `with: { ref: ${{ github.head_ref }} }`
+    let wf_flow_unq = """
+name: FlowWithUnq
+on: pull_request_target
+permissions:
+  contents: read
+jobs:
+  t:
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { ref: $${{ github.head_ref }} }
+"""
+    let r_fwu = audit_workflow(wf_flow_unq, "flow_with_unq.yml")
+    assert(has_rule(r_fwu, "GHA002"))
+
+    // 3b. Escaped quote and comma inside flow-style `with:` must not confuse ref/persist-credentials parsing
+    let wf_flow_esc = """
+name: FlowWithEsc
+on: pull_request_target
+permissions:
+  contents: read
+jobs:
+  t:
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { label: "a\\"b,c # not comment", ref: "$${{ github.event.pull_request.head.sha }}", persist-credentials: false }
+"""
+    let r_fwe = audit_workflow(wf_flow_esc, "flow_with_esc.yml")
+    assert(has_rule(r_fwe, "GHA002"))
+    assert(!has_rule(r_fwe, "GHA007"))
+
+    // 4. Root SARIF 2.1.0 must place ok & summary inside `properties` (not at root)
+    let sarif = audit_sarif_json(wf_safe_dash)
+    assert(sarif.starts_with("{\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":["))
+    assert(sarif.contains("\"properties\":{\"ok\":true,\"summary\":"))
+}
+
 test "verify_property_gha_untrusted_context_soundness" {
     verify.property(.{ seed: 202622u64, trials: 60u64, name: "gha_untrusted_run_always_flagged" }) { mut t =>
         let ctxs: Vec<str> = [

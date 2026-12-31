@@ -336,27 +336,39 @@ _sk.skip_value()?
     .Ok((opts, nodes, edges))
 }
 
-/// DFS cycle-breaking pass: reverses back-edges so the working graph is a DAG.
+/// Iterative DFS cycle-breaking pass: reverses back-edges without risking stack overflow on deep chains.
 priv fn dfs_break_cycles(
-    u: u64,
+    start: u64,
     adj_dst: [Vec<u64>],
     adj_eidx: [Vec<u64>],
     mut color: [u8],
     mut is_rev: [bool],
 ) {
-    color[u] = 1u8
-    let dlist = adj_dst[u].view_of()
-    let elist = adj_eidx[u].view_of()
-    for k in 0u64..dlist.len() {
-        let v = dlist[k]
-        let eidx = elist[k]
-        if color[v] == 1u8 {
-            is_rev[eidx] = true
-        } else if color[v] == 0u8 {
-            dfs_break_cycles(v, adj_dst, adj_eidx, mut color, mut is_rev)
+    let stack_u: Vec<u64> = [start]
+    let stack_k: Vec<u64> = [0u64]
+    color[start] = 1u8
+    while stack_u.len() > 0u64 {
+        let top = stack_u.len() - 1u64
+        let u = stack_u[top]
+        let k = stack_k[top]
+        let dlist = adj_dst[u].view_of()
+        if k < dlist.len() {
+            stack_k[top] = k + 1u64
+            let v = dlist[k]
+            let eidx = adj_eidx[u][k]
+            if color[v] == 1u8 {
+                is_rev[eidx] = true
+            } else if color[v] == 0u8 {
+                color[v] = 1u8
+                stack_u.push(v)
+                stack_k.push(0u64)
+            }
+        } else {
+            color[u] = 2u8
+            let _ = stack_u.pop() ?? 0u64
+            let _ = stack_k.pop() ?? 0u64
         }
     }
-    color[u] = 2u8
 }
 
 /// Counts edge crossings between two consecutive ordered layers `top_layer` and `bot_layer`.

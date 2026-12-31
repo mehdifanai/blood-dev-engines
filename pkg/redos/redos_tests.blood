@@ -83,6 +83,64 @@ test "redos_epsilon_cycles_multichar_ida_and_accepting_witness_paths" {
     assert(r_safe.ok && !r_safe.vulnerable)
 }
 
+test "redos_rejects_unsupported_escapes_and_bounds_without_clamping" {
+    // \b and other unsupported alpha/digit escapes must fail explicitly
+    assert(!analyze_patterns("\\bfoo\\b", "").ok)
+    assert(!analyze_patterns("[a\\b]", "").ok)
+    assert(!analyze_patterns("(a)\\1", "").ok)
+
+    // Repeat bounds > 32 must NOT be silently clamped to 32
+    let eq_40_50 = analyze_patterns("a{1,40}", "a{1,50}")
+    assert(eq_40_50.ok)
+    assert(eq_40_50.compare_done)
+    assert(eq_40_50.relation == "subset")
+    assert(eq_40_50.diff_b_minus_a.len() == 41u64)
+
+    let r_33_35 = analyze_patterns("a{33,35}", "")
+    assert(r_33_35.ok && !r_33_35.vulnerable && !r_33_35.inconclusive && r_33_35.status == "safe")
+
+    // Excessively large or overflowing repeat bounds return explicit errors
+    assert(!analyze_patterns("a{1,500}", "").ok)
+    assert(!analyze_patterns("a{99999999999999999999999}", "").ok)
+}
+
+test "redos_long_prefixes_multichar_eda_and_inconclusive_caps" {
+    // 7-char duplicated alternation requires >6-step pump detection
+    let r_alt7 = analyze_patterns("^(abcdefg|abcdefg)+$", "")
+    assert(r_alt7.ok && r_alt7.vulnerable && r_alt7.ambiguity == "EDA" && r_alt7.status == "vulnerable")
+    assert(!r_alt7.inconclusive && r_alt7.witness_paths >= 2u64)
+    assert(matches_pattern("^(abcdefg|abcdefg)+$", "${r_alt7.prefix}${repeat_str(r_alt7.pump, 5u64)}bcdefg"))
+    assert(!matches_pattern("^(abcdefg|abcdefg)+$", r_alt7.witness))
+
+    // 4-char multi-char IDA must be detected, while single-loop ^(abcdefg)+$ stays safe
+    let r_ida4 = analyze_patterns("(abcd)+.*(abcd)+", "")
+    assert(r_ida4.ok && r_ida4.vulnerable && r_ida4.ambiguity == "IDA" && r_ida4.witness_paths >= 2u64)
+    let r_lin7 = analyze_patterns("^(abcdefg)+$", "")
+    assert(r_lin7.ok && !r_lin7.vulnerable && !r_lin7.inconclusive && r_lin7.status == "safe")
+    // 8-char multi-char IDA exceeds length-6 cycle cap -> inconclusive, never linear
+    let r_ida8 = analyze_patterns("(abcdefgh)+.*(abcdefgh)+", "")
+    assert(r_ida8.ok && !r_ida8.vulnerable && r_ida8.inconclusive && r_ida8.status == "inconclusive")
+    assert(!r_ida8.complexity.contains("linear"))
+
+    // 65-char literal prefix before (a+)+$ must not hit active-state or 16-char BFS cap
+    let r_p65 = analyze_patterns("x{65}(a+)+$", "")
+    assert(r_p65.ok && r_p65.vulnerable && r_p65.ambiguity == "EDA" && r_p65.status == "vulnerable")
+    assert(r_p65.prefix.len() >= 65u64 && r_p65.witness_paths >= 2u64)
+    for pi in 0u64..65u64 {
+        assert(r_p65.prefix.byte(pi) == 120u8)
+    }
+    assert(matches_pattern("x{65}(a+)+$", "${r_p65.prefix}${repeat_str(r_p65.pump, 5u64)}"))
+    assert(!matches_pattern("x{65}(a+)+$", r_p65.witness))
+
+    // Extremely long cyclic alternation exceeding pump-length cap must report inconclusive, never linear!
+    let r_inc = analyze_patterns("^(abcdefghijklmnopqrstuvwxyz|abcdefghijklmnopqrstuvwxyz)+$", "")
+    assert(r_inc.ok && !r_inc.vulnerable && r_inc.inconclusive && r_inc.status == "inconclusive")
+    assert(r_inc.ambiguity == "inconclusive")
+    assert(!r_inc.complexity.contains("linear"))
+    let j_inc = analyze_json("{\"pattern\":\"^(abcdefghijklmnopqrstuvwxyz|abcdefghijklmnopqrstuvwxyz)+$\"}")
+    assert(j_inc.contains("\"status\":\"inconclusive\"") && j_inc.contains("\"inconclusive\":true"))
+}
+
 test "verify_property_redos_witness_and_matcher_soundness" {
     verify.property(.{ seed: 202633u64, trials: 40u64, name: "redos_eda_witness_ambiguous" }) { mut t =>
         let chars: Vec<str> = ["a", "b", "x", "0"]

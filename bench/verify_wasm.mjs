@@ -128,6 +128,50 @@ const ghaClean = callJson(
     "          persist-credentials: false",
   ].join("\n")
 );
+const ghaSafeDash = callJson(
+  "gha_audit",
+  [
+    "name: SafeDash",
+    "on: push",
+    "permissions:",
+    "  contents: read",
+    "jobs:",
+    "  t:",
+    "    steps:",
+    "      - run: |",
+    '          echo "$TITLE"',
+    "        env:",
+    "          TITLE: ${{ github.event.issue.title }}",
+  ].join("\n")
+);
+const ghaFlowWith = callJson(
+  "gha_audit",
+  [
+    "name: FlowWith",
+    "on: pull_request_target",
+    "permissions:",
+    "  contents: read",
+    "jobs:",
+    "  t:",
+    "    steps:",
+    "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+    '        with: { ref: "${{ github.event.pull_request.head.sha }}", persist-credentials: false }',
+  ].join("\n")
+);
+const ghaFlowEscaped = callJson(
+  "gha_audit",
+  [
+    "name: FlowWithEsc",
+    "on: pull_request_target",
+    "permissions:",
+    "  contents: read",
+    "jobs:",
+    "  t:",
+    "    steps:",
+    "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+    '        with: { label: "a\\"b,c # not comment", ref: "${{ github.event.pull_request.head.sha }}", persist-credentials: false }',
+  ].join("\n")
+);
 const ghaEmpty = callJson("gha_audit", "");
 
 // 3. ReDoS analyze
@@ -135,6 +179,15 @@ const redosEda = callJson("redos_analyze", { pattern: "(a+)+$" });
 const redosIda = callJson("redos_analyze", { pattern: "a+a+$" });
 const redosSafe = callJson("redos_analyze", { pattern: "^[a-z0-9]+@[a-z0-9]+\\.[a-z]{2,4}$" });
 const redosEq = callJson("redos_analyze", { pattern: "(a|b)*", compareTo: "[ab]*" });
+const redos40_50 = callJson("redos_analyze", { pattern: "a{1,40}", compareTo: "a{1,50}" });
+const redos33_35 = callJson("redos_analyze", { pattern: "a{33,35}" });
+const redosAlt7 = callJson("redos_analyze", { pattern: "^(abcdefg|abcdefg)+$" });
+const redosIda4 = callJson("redos_analyze", { pattern: "(abcd)+.*(abcd)+" });
+const redosLin7 = callJson("redos_analyze", { pattern: "^(abcdefg)+$" });
+const redosIda8 = callJson("redos_analyze", { pattern: "(abcdefgh)+.*(abcdefgh)+" });
+const redosPref65 = callJson("redos_analyze", { pattern: "x{65}(a+)+$" });
+const redosInconc = callJson("redos_analyze", { pattern: "^(abcdefghijklmnopqrstuvwxyz|abcdefghijklmnopqrstuvwxyz)+$" });
+const redosWordB = callJson("redos_analyze", { pattern: "\\bfoo\\b" });
 const redosBad = callJson("redos_analyze", { pattern: "(unclosed" });
 
 // 4. PubGrub solver
@@ -158,7 +211,62 @@ const pgUnsat = callJson("pubgrub_solve", {
     c: { "1.0.0": {}, "2.0.0": {} },
   },
 });
+const pgPreBound = callJson("pubgrub_solve", {
+  root: "app",
+  rootVersion: "1.0.0",
+  packages: {
+    app: { "1.0.0": { foo: "^1.0.0" } },
+    foo: { "1.0.0": {}, "2.0.0-beta.1": {} },
+  },
+});
+const pgCaret0 = callJson("pubgrub_solve", {
+  root: "app",
+  rootVersion: "1.0.0",
+  packages: {
+    app: { "1.0.0": { foo: "^0" } },
+    foo: { "0.3.0": {}, "1.0.0-beta.1": {} },
+  },
+});
+const pgOverflow = callJson("pubgrub_solve", {
+  root: "app",
+  rootVersion: "1.0.0",
+  packages: {
+    app: { "1.0.0": { foo: "^18446744073709551615.0.0" } },
+    foo: { "1.0.0": {} },
+  },
+});
+const pgLeadingZeroEq = callJson("pubgrub_solve", {
+  root: "app",
+  rootVersion: "1.0.0",
+  packages: {
+    app: { "1.0.0": { foo: "=1.0.0-01" } },
+    foo: { "1.0.0-1": {} },
+  },
+});
+const pgLeadingZeroGt = callJson("pubgrub_solve", {
+  root: "app",
+  rootVersion: "1.0.0",
+  packages: {
+    app: { "1.0.0": { foo: ">1.0.0-1" } },
+    foo: { "1.0.0-01": {} },
+  },
+});
+const pg515Pkgs = { app: { "1.0.0": {} } };
+for (let i = 0; i < 515; i++) {
+  pg515Pkgs.app["1.0.0"][`p${i}`] = "^1.0.0";
+  pg515Pkgs[`p${i}`] = { "1.0.0": {} };
+}
+const pgLimit = callJson("pubgrub_solve", { root: "app", rootVersion: "1.0.0", packages: pg515Pkgs }, 4096);
 const pgBad = callJson("pubgrub_solve", "{}");
+
+// 4b. Dagre 5,000-node deep chain
+const chainNodes = [];
+const chainEdges = [];
+for (let i = 0; i < 5000; i++) {
+  chainNodes.push({ id: `n${i}`, width: 60, height: 24 });
+  if (i > 0) chainEdges.push({ from: `n${i - 1}`, to: `n${i}` });
+}
+const dagreChain = callJson("dagre_layout", { direction: "TB", nodes: chainNodes, edges: chainEdges }, 65536);
 
 // 5. Self-audit this very zero-import WASM binary directly as raw bytes + truncated bytes!
 const selfAudit = callExportBytes("wasm_audit_module", new Uint8Array(bytes), 128);
@@ -166,7 +274,7 @@ const truncAudit = callExportBytes("wasm_audit_module", new Uint8Array([0x00, 0x
 
 // 6. Doctor audit
 const docClean = callJson("doctor_audit", {
-  workspace: 'Workspace {\n  members: ["pkg/*", "examples"]\n  toolchain: "0.0.28"\n}\n',
+  workspace: 'Workspace {\n  members: ["pkg/*", "examples"],\n  toolchain: "0.0.28", // pinned\n}\n',
   packages: [
     {
       path: "pkg/a/package.blood",
@@ -181,29 +289,61 @@ const docClean = callJson("doctor_audit", {
   ],
   files: ["LICENSE", "SECURITY.md", ".github/workflows/blood-scan.yml"],
 });
+const docDashRunUses = callJson("doctor_audit", {
+  workspace: 'Workspace {\n  members: ["pkg/*", "examples"],\n  toolchain: "0.0.28",\n}\n',
+  packages: [],
+  workflows: [
+    {
+      path: ".github/workflows/ci.yml",
+      content: "name: CI\non: push\npermissions:\n  contents: read\njobs:\n  t:\n    steps:\n      - run: |\n          echo ok\n        uses: actions/checkout@v4\n",
+    },
+  ],
+  files: [],
+});
 const docBad = callJson("doctor_audit", {
   workspace: 'Workspace { members: ["pkg/*"] toolchain: "0.0.20" }',
   packages: [{ path: "pkg/x/package.blood", content: 'Package { name: "x" }' }],
   files: ["docs/leaked.wasm"],
 });
 
+const ghaRootKeys = (obj) => Object.keys(obj).sort().join(",");
 const checks = [
   ["dagre_valid_and_buffer_resize", dagreSmall.resized === true && dagreSmall.parsed.ok === true && dagreSmall.parsed.svg.includes("<svg") && dagreSmall.parsed.svg.includes("Check — α") && dagreSmall.parsed.reversedCount === 1 && dagreSmall.parsed.dummyCount >= 1],
+  ["dagre_5000_chain_no_overflow", dagreChain.parsed.ok === true && dagreChain.parsed.layers === 5000 && dagreChain.parsed.nodes.length === 5000],
   ["dagre_malformed_rejected", dagreBad.parsed.ok === false],
-  ["gha_vuln_sarif_210", ghaVuln.parsed.ok === true && ghaVuln.parsed.version === "2.1.0" && ghaVuln.parsed.summary.error >= 3 && ghaVuln.parsed.runs[0].results.some((r) => r.ruleId === "GHA001") && ghaVuln.parsed.runs[0].results.some((r) => r.ruleId === "GHA002")],
-  ["gha_clean_zero_findings", ghaClean.parsed.ok === true && ghaClean.parsed.summary.total === 0],
+  ["gha_vuln_sarif_210_strict_root", ghaRootKeys(ghaVuln.parsed) === "$schema,properties,runs,version" && ghaVuln.parsed.properties.ok === true && ghaVuln.parsed.version === "2.1.0" && ghaVuln.parsed.properties.summary.error >= 3 && ghaVuln.parsed.runs[0].results.some((r) => r.ruleId === "GHA001") && ghaVuln.parsed.runs[0].results.some((r) => r.ruleId === "GHA002")],
+  ["gha_clean_zero_findings", ghaRootKeys(ghaClean.parsed) === "$schema,properties,runs,version" && ghaClean.parsed.properties.ok === true && ghaClean.parsed.properties.summary.total === 0],
+  ["gha_dash_run_safe_env_zero_findings", ghaSafeDash.parsed.properties.ok === true && ghaSafeDash.parsed.properties.summary.total === 0],
+  ["gha_flow_with_ref_flagged", ghaFlowWith.parsed.properties.ok === true && ghaFlowWith.parsed.runs[0].results.some((r) => r.ruleId === "GHA002") && !ghaFlowWith.parsed.runs[0].results.some((r) => r.ruleId === "GHA007")],
+  ["gha_flow_with_escaped_quote_flagged", ghaFlowEscaped.parsed.properties.ok === true && ghaFlowEscaped.parsed.runs[0].results.some((r) => r.ruleId === "GHA002") && !ghaFlowEscaped.parsed.runs[0].results.some((r) => r.ruleId === "GHA007")],
   ["gha_empty_rejected", ghaEmpty.parsed.ok === false],
   ["redos_eda_detected", redosEda.parsed.ok === true && redosEda.parsed.vulnerable === true && redosEda.parsed.ambiguity === "EDA" && redosEda.parsed.witnessPaths > 1],
   ["redos_ida_detected", redosIda.parsed.ok === true && redosIda.parsed.vulnerable === true && redosIda.parsed.ambiguity === "IDA"],
-  ["redos_safe_linear", redosSafe.parsed.ok === true && redosSafe.parsed.vulnerable === false && redosSafe.parsed.ambiguity === "none"],
+  ["redos_safe_linear", redosSafe.parsed.ok === true && redosSafe.parsed.vulnerable === false && redosSafe.parsed.ambiguity === "none" && redosSafe.parsed.status === "safe"],
   ["redos_dfa_equivalent", redosEq.parsed.ok === true && redosEq.parsed.equivalence.relation === "equivalent"],
+  ["redos_bounds_40_vs_50_not_clamped", redos40_50.parsed.ok === true && redos40_50.parsed.equivalence.relation === "subset" && redos40_50.parsed.equivalence.diffBMinusA.length === 41],
+  ["redos_bounds_33_35_accepted", redos33_35.parsed.ok === true && redos33_35.parsed.status === "safe"],
+  ["redos_alt7_eda_detected", redosAlt7.parsed.ok === true && redosAlt7.parsed.vulnerable === true && redosAlt7.parsed.ambiguity === "EDA" && redosAlt7.parsed.witnessPaths >= 2],
+  ["redos_ida4_detected", redosIda4.parsed.ok === true && redosIda4.parsed.vulnerable === true && redosIda4.parsed.ambiguity === "IDA" && redosIda4.parsed.witnessPaths >= 2],
+  ["redos_lin7_stays_safe", redosLin7.parsed.ok === true && redosLin7.parsed.vulnerable === false && redosLin7.parsed.inconclusive === false && redosLin7.parsed.status === "safe"],
+  ["redos_ida8_inconclusive", redosIda8.parsed.ok === true && redosIda8.parsed.vulnerable === false && redosIda8.parsed.inconclusive === true && redosIda8.parsed.status === "inconclusive"],
+  ["redos_prefix65_eda_witness", redosPref65.parsed.ok === true && redosPref65.parsed.vulnerable === true && redosPref65.parsed.witness.prefix.startsWith("x".repeat(65)) && redosPref65.parsed.witnessPaths >= 2],
+  ["redos_long_cycle_inconclusive", redosInconc.parsed.ok === true && redosInconc.parsed.vulnerable === false && redosInconc.parsed.inconclusive === true && redosInconc.parsed.status === "inconclusive"],
+  ["redos_unsupported_escape_b_rejected", redosWordB.parsed.ok === false],
   ["redos_malformed_rejected", redosBad.parsed.ok === false],
   ["pubgrub_sat_verified", pgSat.parsed.ok === true && pgSat.parsed.satisfiable === true && pgSat.parsed.verified === true && pgSat.parsed.solution.foo === "1.0.0"],
-  ["pubgrub_unsat_explanation", pgUnsat.parsed.ok === true && pgUnsat.parsed.satisfiable === false && pgUnsat.parsed.explanation.includes("version solving failed")],
+  ["pubgrub_unsat_explanation", pgUnsat.parsed.ok === true && pgUnsat.parsed.satisfiable === false && pgUnsat.parsed.status === "unsatisfiable" && pgUnsat.parsed.explanation.includes("version solving failed")],
+  ["pubgrub_caret_excludes_next_major_pre", pgPreBound.parsed.ok === true && pgPreBound.parsed.satisfiable === true && pgPreBound.parsed.solution.foo === "1.0.0"],
+  ["pubgrub_caret_zero_accepts_0_3_0", pgCaret0.parsed.ok === true && pgCaret0.parsed.satisfiable === true && pgCaret0.parsed.solution.foo === "0.3.0"],
+  ["pubgrub_u64_max_no_trap", pgOverflow.parsed.ok === false],
+  ["pubgrub_leading_zero_pre_eq", pgLeadingZeroEq.parsed.ok === true && pgLeadingZeroEq.parsed.satisfiable === true],
+  ["pubgrub_leading_zero_pre_gt_unsat", pgLeadingZeroGt.parsed.ok === true && pgLeadingZeroGt.parsed.status === "unsatisfiable"],
+  ["pubgrub_515_deps_limit_exceeded", pgLimit.parsed.ok === false && pgLimit.parsed.status === "limit_exceeded" && pgLimit.parsed.satisfiable === false],
   ["pubgrub_malformed_rejected", pgBad.parsed.ok === false],
   ["wasm_self_audit_zero_imports_grade_a", selfAudit.resized === true && selfAudit.parsed.ok === true && selfAudit.parsed.zeroImports === true && selfAudit.parsed.importCount === 0 && selfAudit.parsed.exportCount >= 6 && selfAudit.parsed.topFunctions.length >= 1],
   ["wasm_truncated_safe_error", truncAudit.parsed.ok === false && truncAudit.parsed.grade === "F"],
-  ["doctor_clean_100", docClean.parsed.ok === true && docClean.parsed.score === 100 && docClean.parsed.holReady === true],
+  ["doctor_clean_100_trailing_comma_comment", docClean.parsed.ok === true && docClean.parsed.score === 100 && docClean.parsed.holReady === true],
+  ["doctor_dash_run_sibling_uses_flagged", docDashRunUses.parsed.ok === true && docDashRunUses.parsed.findings.some((f) => f.ruleId === "DOC005")],
   ["doctor_bad_flagged", docBad.parsed.ok === true && docBad.parsed.holReady === false && docBad.parsed.findings.some((f) => f.ruleId === "DOC006")],
 ];
 
@@ -212,10 +352,21 @@ if (failed.length > 0) {
   console.error(`[FAIL] WASM verification failed: ${failed.join(", ")}`);
   console.error({
     dagreSmall,
-    ghaVuln: ghaVuln.parsed.summary,
-    redosEda: redosEda.parsed,
-    redosIda: redosIda.parsed,
-    redosSafe: redosSafe.parsed,
+    dagreChainOk: dagreChain.parsed.ok,
+    dagreChainLayers: dagreChain.parsed.layers,
+    ghaVuln: ghaVuln.parsed.properties?.summary,
+    ghaSafeDash: ghaSafeDash.parsed.properties?.summary,
+    ghaFlowWith: ghaFlowWith.parsed.runs?.[0]?.results,
+    redos40_50: redos40_50.parsed,
+    redos33_35: redos33_35.parsed,
+    redosAlt7: redosAlt7.parsed,
+    redosPref65: redosPref65.parsed,
+    redosInconc: redosInconc.parsed,
+    redosWordB: redosWordB.parsed,
+    pgPreBound: pgPreBound.parsed,
+    pgCaret0: pgCaret0.parsed,
+    pgOverflow: pgOverflow.parsed,
+    pgLimit: pgLimit.parsed,
     selfAudit: selfAudit.parsed,
     docClean: docClean.parsed,
     docBad: docBad.parsed,
