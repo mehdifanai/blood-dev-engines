@@ -189,6 +189,26 @@ const redosPref65 = callJson("redos_analyze", { pattern: "x{65}(a+)+$" });
 const redosInconc = callJson("redos_analyze", { pattern: "^(abcdefghijklmnopqrstuvwxyz|abcdefghijklmnopqrstuvwxyz)+$" });
 const redosWordB = callJson("redos_analyze", { pattern: "\\bfoo\\b" });
 const redosBad = callJson("redos_analyze", { pattern: "(unclosed" });
+const redosSafeDashD = callJson("redos_analyze", { pattern: "^.*-\\d+$" });
+const redosSafeDotAz = callJson("redos_analyze", { pattern: "^.*\\.[a-z]+$" });
+const redosSafeSlash = callJson("redos_analyze", { pattern: "^.*/[^/]+$" });
+const redosSafeDomain = callJson("redos_analyze", { pattern: "^[\\w.-]+\\.[a-z]{2,}$" });
+const redosSafeEmailDot = callJson("redos_analyze", { pattern: "^[a-z0-9.]+@[a-z0-9.]+\\.[a-z]+$" });
+const redosHiddenIda1 = callJson("redos_analyze", { pattern: "^.*-\\d+x\\d+\\d+$" });
+const redosHiddenIda2 = callJson("redos_analyze", { pattern: "^.*-\\d+(ab)+(ab)+$" });
+const redosEqDashD = callJson("redos_analyze", { pattern: "^.*-\\d+$", compareTo: "^.*$" });
+const redosEqTrunc = callJson("redos_analyze", { pattern: "a|(b|c)*b(b|c){8}d", compareTo: "a|e|(b|c)*b(b|c){8}" });
+const redosCyc12 = callJson("redos_analyze", { pattern: "a+(aa)+$" });
+const redosCyc23 = callJson("redos_analyze", { pattern: "^(aa)+(aaa)+$" });
+const redosNonOverCyc = callJson("redos_analyze", { pattern: "^.*-(aa)+$" });
+const redosBridge3Aa = callJson("redos_analyze", { pattern: "^(aa)+aa(aa)+$" });
+const redosBridge3Ab = callJson("redos_analyze", { pattern: "^(ab)+ab(ab)+$" });
+const redosBridge5Ab = callJson("redos_analyze", { pattern: "^(ab)+ababab(ab)+$" });
+const redosTabCyc = callJson("redos_analyze", { pattern: "^\\t+(\\t\\t)+$" });
+const redosTab23Cyc = callJson("redos_analyze", { pattern: "^(\\t\\t)+(\\t\\t\\t)+$" });
+const redosWsCyc = callJson("redos_analyze", { pattern: "^\\s+(\\s\\s)+$" });
+const redosEda256 = callJson("redos_analyze", { pattern: "a".repeat(120) + "(a+)+$" });
+const redosCyc272 = callJson("redos_analyze", { pattern: "a".repeat(130) + "(ab)+$" });
 
 // 4. PubGrub solver
 const pgSat = callJson("pubgrub_solve", {
@@ -331,6 +351,26 @@ const checks = [
   ["redos_long_cycle_inconclusive", redosInconc.parsed.ok === true && redosInconc.parsed.vulnerable === false && redosInconc.parsed.inconclusive === true && redosInconc.parsed.status === "inconclusive"],
   ["redos_unsupported_escape_b_rejected", redosWordB.parsed.ok === false],
   ["redos_malformed_rejected", redosBad.parsed.ok === false],
+  ["redos_safe_dash_d", redosSafeDashD.parsed.ok === true && redosSafeDashD.parsed.status === "safe" && redosSafeDashD.parsed.vulnerable === false],
+  ["redos_safe_dot_az", redosSafeDotAz.parsed.ok === true && redosSafeDotAz.parsed.status === "safe" && redosSafeDotAz.parsed.vulnerable === false],
+  ["redos_safe_slash", redosSafeSlash.parsed.ok === true && redosSafeSlash.parsed.status === "safe" && redosSafeSlash.parsed.vulnerable === false],
+  ["redos_safe_domain", redosSafeDomain.parsed.ok === true && redosSafeDomain.parsed.status === "safe" && redosSafeDomain.parsed.vulnerable === false],
+  ["redos_safe_email_dot", redosSafeEmailDot.parsed.ok === true && redosSafeEmailDot.parsed.status === "safe" && redosSafeEmailDot.parsed.vulnerable === false],
+  ["redos_hidden_ida_dxd", redosHiddenIda1.parsed.ok === true && redosHiddenIda1.parsed.vulnerable === true && redosHiddenIda1.parsed.ambiguity === "IDA" && redosHiddenIda1.parsed.witnessPaths >= 2],
+  ["redos_hidden_ida_abab", redosHiddenIda2.parsed.ok === true && redosHiddenIda2.parsed.vulnerable === true && redosHiddenIda2.parsed.ambiguity === "IDA" && redosHiddenIda2.parsed.witnessPaths >= 2],
+  ["redos_eq_dash_d_subset", redosEqDashD.parsed.ok === true && redosEqDashD.parsed.status === "safe" && redosEqDashD.parsed.equivalence.relation === "subset"],
+  ["redos_eq_truncated_unknown_limit", redosEqTrunc.parsed.ok === true && redosEqTrunc.parsed.equivalence.relation === "unknown_limit"],
+  ["redos_cycle_1_2_ida", redosCyc12.parsed.ok === true && redosCyc12.parsed.vulnerable === true && redosCyc12.parsed.ambiguity === "IDA" && redosCyc12.parsed.witnessPaths >= 2],
+  ["redos_cycle_2_3_ida", redosCyc23.parsed.ok === true && redosCyc23.parsed.vulnerable === true && redosCyc23.parsed.ambiguity === "IDA" && redosCyc23.parsed.witnessPaths >= 2],
+  ["redos_non_overlapping_cycle_safe", redosNonOverCyc.parsed.ok === true && redosNonOverCyc.parsed.status === "safe" && redosNonOverCyc.parsed.vulnerable === false],
+  ["redos_bridge_3rep_aa_ida", redosBridge3Aa.parsed.ok === true && redosBridge3Aa.parsed.vulnerable === true && redosBridge3Aa.parsed.ambiguity === "IDA" && redosBridge3Aa.parsed.witnessPaths >= 2],
+  ["redos_bridge_3rep_ab_ida", redosBridge3Ab.parsed.ok === true && redosBridge3Ab.parsed.vulnerable === true && redosBridge3Ab.parsed.ambiguity === "IDA" && redosBridge3Ab.parsed.witnessPaths >= 2],
+  ["redos_bridge_5rep_ab_ida", redosBridge5Ab.parsed.ok === true && redosBridge5Ab.parsed.vulnerable === true && redosBridge5Ab.parsed.ambiguity === "IDA" && redosBridge5Ab.parsed.witnessPaths >= 2],
+  ["redos_tab_cycle_1_2_ida", redosTabCyc.parsed.ok === true && redosTabCyc.parsed.vulnerable === true && redosTabCyc.parsed.ambiguity === "IDA" && redosTabCyc.parsed.witnessPaths >= 2],
+  ["redos_tab_cycle_2_3_ida", redosTab23Cyc.parsed.ok === true && redosTab23Cyc.parsed.vulnerable === true && redosTab23Cyc.parsed.ambiguity === "IDA" && redosTab23Cyc.parsed.witnessPaths >= 2],
+  ["redos_ws_cycle_1_2_ida", redosWsCyc.parsed.ok === true && redosWsCyc.parsed.vulnerable === true && redosWsCyc.parsed.ambiguity === "IDA" && redosWsCyc.parsed.witnessPaths >= 2],
+  ["redos_eda_256_states_exact", redosEda256.parsed.ok === true && redosEda256.parsed.nfaStates === 256 && redosEda256.parsed.vulnerable === true && redosEda256.parsed.ambiguity === "EDA"],
+  ["redos_cyc_272_states_inconclusive", redosCyc272.parsed.ok === true && redosCyc272.parsed.nfaStates === 272 && redosCyc272.parsed.status === "inconclusive" && redosCyc272.parsed.inconclusive === true],
   ["pubgrub_sat_verified", pgSat.parsed.ok === true && pgSat.parsed.satisfiable === true && pgSat.parsed.verified === true && pgSat.parsed.solution.foo === "1.0.0"],
   ["pubgrub_unsat_explanation", pgUnsat.parsed.ok === true && pgUnsat.parsed.satisfiable === false && pgUnsat.parsed.status === "unsatisfiable" && pgUnsat.parsed.explanation.includes("version solving failed")],
   ["pubgrub_caret_excludes_next_major_pre", pgPreBound.parsed.ok === true && pgPreBound.parsed.satisfiable === true && pgPreBound.parsed.solution.foo === "1.0.0"],
@@ -363,6 +403,26 @@ if (failed.length > 0) {
     redosPref65: redosPref65.parsed,
     redosInconc: redosInconc.parsed,
     redosWordB: redosWordB.parsed,
+    redosSafeDashD: redosSafeDashD.parsed,
+    redosSafeDotAz: redosSafeDotAz.parsed,
+    redosSafeSlash: redosSafeSlash.parsed,
+    redosSafeDomain: redosSafeDomain.parsed,
+    redosSafeEmailDot: redosSafeEmailDot.parsed,
+    redosHiddenIda1: redosHiddenIda1.parsed,
+    redosHiddenIda2: redosHiddenIda2.parsed,
+    redosEqDashD: redosEqDashD.parsed,
+    redosEqTrunc: redosEqTrunc.parsed,
+    redosCyc12: redosCyc12.parsed,
+    redosCyc23: redosCyc23.parsed,
+    redosNonOverCyc: redosNonOverCyc.parsed,
+    redosBridge3Aa: redosBridge3Aa.parsed,
+    redosBridge3Ab: redosBridge3Ab.parsed,
+    redosBridge5Ab: redosBridge5Ab.parsed,
+    redosTabCyc: redosTabCyc.parsed,
+    redosTab23Cyc: redosTab23Cyc.parsed,
+    redosWsCyc: redosWsCyc.parsed,
+    redosEda256: redosEda256.parsed,
+    redosCyc272: redosCyc272.parsed,
     pgPreBound: pgPreBound.parsed,
     pgCaret0: pgCaret0.parsed,
     pgOverflow: pgOverflow.parsed,

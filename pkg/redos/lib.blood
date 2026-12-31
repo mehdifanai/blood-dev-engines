@@ -1289,10 +1289,13 @@ priv fn state_cycles_on_word(nfa: Nfa, state: u64, word: str) -> bool {
     cur.contains(state)
 }
 
-/// Finds a shortest non-empty printable cycle word of length 2..6 back to `state`.
-/// Only explores states in `can_reach_state` so non-cyclic downstream tails never trigger `hit_limit`.
-/// Returns `(word_opt, hit_limit)`.
-priv fn find_short_cycle_word(nfa: Nfa, reps: [u8], state: u64, can_reach_state: [bool]) -> (Option<str>, bool) {
+priv fn find_short_cycle_word_mode(
+    nfa: Nfa,
+    reps: [u8],
+    state: u64,
+    can_reach_state: [bool],
+    printable_only: bool
+) -> (Option<str>, bool) {
     let max_len: u64 = 6u64
     let max_q: u64 = 256u64
     let q_st: Vec<u64> = []
@@ -1300,7 +1303,7 @@ priv fn find_short_cycle_word(nfa: Nfa, reps: [u8], state: u64, can_reach_state:
     let hit_limit = false
     for r in 0u64..reps.len() {
         let b = reps[r]
-        if !is_printable_ascii(b) {
+        if printable_only && !is_printable_ascii(b) {
             continue
         }
         let hits = step_symbol_counts(nfa, state, b)
@@ -1329,7 +1332,7 @@ priv fn find_short_cycle_word(nfa: Nfa, reps: [u8], state: u64, can_reach_state:
         }
         for r in 0u64..reps.len() {
             let b = reps[r]
-            if !is_printable_ascii(b) {
+            if printable_only && !is_printable_ascii(b) {
                 continue
             }
             let hits = step_symbol_counts(nfa, u, b)
@@ -1359,29 +1362,158 @@ priv fn find_short_cycle_word(nfa: Nfa, reps: [u8], state: u64, can_reach_state:
     (.None, hit_limit)
 }
 
-/// Checks if `p` can reach `q` after one or more complete repetitions of `word`.
-priv fn word_reaches_state(nfa: Nfa, p: u64, q: u64, word: str) -> bool {
-    let cur: Vec<u64> = [p]
-    for _step in 0u64..2u64 {
-        for i in 0u64..word.len() {
-            let b = word.byte(i)
-            let nxt: Vec<u64> = []
-            for k in 0u64..cur.len() {
-                let hits = step_symbol_counts(nfa, cur[k], b)
-                for j in 0u64..hits.len() {
-                    let (d, _c) = hits[j]
-                    if !nxt.contains(d) {
-                        nxt.push(d)
-                    }
+/// Finds a shortest non-empty cycle word of length 2..6 back to `state`, preferring printable ASCII.
+/// Falls back to all ASCII bytes (including whitespace/control) when no printable cycle is found.
+/// Only explores states in `can_reach_state` so non-cyclic downstream tails never trigger `hit_limit`.
+/// Returns `(word_opt, hit_limit)`.
+priv fn find_short_cycle_word(nfa: Nfa, reps: [u8], state: u64, can_reach_state: [bool]) -> (Option<str>, bool) {
+    let (p_opt, p_lim) = find_short_cycle_word_mode(nfa, reps, state, can_reach_state, true)
+    if p_opt is .Some(w) {
+        return (.Some(w), false)
+    }
+    let (a_opt, a_lim) = find_short_cycle_word_mode(nfa, reps, state, can_reach_state, false)
+    if a_opt is .Some(w) {
+        return (.Some(w), false)
+    }
+    (.None, p_lim || a_lim)
+}
+
+/// Returns all NFA states reachable from `start` by consuming exactly `word`.
+priv fn step_word_from(nfa: Nfa, start: u64, word: str) -> Vec<u64> {
+    let cur: Vec<u64> = [start]
+    for i in 0u64..word.len() {
+        let b = word.byte(i)
+        let nxt: Vec<u64> = []
+        for k in 0u64..cur.len() {
+            let hits = step_symbol_counts(nfa, cur[k], b)
+            for j in 0u64..hits.len() {
+                let (d, _c) = hits[j]
+                if !nxt.contains(d) {
+                    nxt.push(d)
                 }
             }
-            cur = nxt
         }
-        if cur.contains(q) {
-            return true
+        if nxt.len() == 0u64 {
+            return nxt
+        }
+        cur = nxt
+    }
+    cur
+}
+
+/// Exact BFS over the `word`-transition graph: returns `.Some(k)` for the minimum `k >= 1`
+/// such that `p` can reach `q` by consuming `word^k`, or `.None` if unreachable.
+priv fn word_reaches_state_steps(nfa: Nfa, p: u64, q: u64, word: str) -> Option<u64> {
+    if word.is_empty() {
+        return .None
+    }
+    let n = nfa.eps.len()
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let q_st: Vec<u64> = []
+    let q_dist: Vec<u64> = []
+    let first = step_word_from(nfa, p, word)
+    for i in 0u64..first.len() {
+        let v = first[i]
+        if v == q {
+            return .Some(1u64)
+        }
+        if !seen[v] {
+            seen[v] = true
+            q_st.push(v)
+            q_dist.push(1u64)
         }
     }
-    false
+    let head: u64 = 0u64
+    while head < q_st.len() {
+        let u = q_st[head]
+        let d = q_dist[head]
+        head += 1u64
+        let nxt = step_word_from(nfa, u, word)
+        for i in 0u64..nxt.len() {
+            let v = nxt[i]
+            if v == q {
+                return .Some(d + 1u64)
+            }
+            if !seen[v] {
+                seen[v] = true
+                q_st.push(v)
+                q_dist.push(d + 1u64)
+            }
+        }
+    }
+    .None
+}
+
+priv fn gcd_u64(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0u64 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    x
+}
+
+/// Synthesizes and verifies an IDA witness for cyclic pair `(p, q)` with common cycle word `cw`.
+/// Returns `(verified_result_opt, hit_limit)`.
+priv fn try_multichar_ida(
+    nfa: Nfa,
+    reps: [u8],
+    pattern: str,
+    n: u64,
+    p: u64,
+    q: u64,
+    cw: str,
+    min_reps: u64
+) -> (Option<RedosResult>, bool) {
+    let prefix = match bfs_word(nfa, reps, nfa.start, p, false) {
+        .Some(w) => w
+        .None => return (.None, true)
+    }
+    let fail_b = pick_non_matching_byte(nfa, q)
+    let sb = std.bytes.Bytes.with_capacity(1u64)
+    sb.push_byte(fail_b)
+    let suffix = sb.to_str() ?? "!"
+    let base_reps: u64 = if cw.len() > 12u64 { 4u64 } else { 6u64 }
+    let needed = min_reps + 2u64
+    let reps_n: u64 = if needed > base_reps { needed } else { base_reps }
+    if reps_n > 64u64 {
+        if min_reps + 1u64 > 64u64 {
+            return (.None, true)
+        }
+        reps_n = min_reps + 1u64
+    }
+    let witness = "$prefix${repeat_str(cw, reps_n)}$suffix"
+    let tail = match bfs_word(nfa, reps, q, nfa.accept, false) {
+        .Some(w) => w
+        .None => return (.None, true)
+    }
+    let check_w = "$prefix${repeat_str(cw, reps_n)}$tail"
+    let paths = count_paths_nfa(nfa, check_w, 10000u64)
+    if paths < 2u64 {
+        return (.None, false)
+    }
+    (.Some(RedosResult {
+        ok: true,
+        error: "",
+        status: "vulnerable",
+        inconclusive: false,
+        pattern: pattern.clone(),
+        vulnerable: true,
+        ambiguity: "IDA",
+        complexity: "polynomial (O(n^2))",
+        prefix: prefix,
+        pump: cw.clone(),
+        suffix: suffix,
+        witness: witness,
+        witness_paths: paths,
+        nfa_states: n,
+        compare_done: false,
+        relation: "n/a",
+        diff_a_minus_b: "",
+        diff_b_minus_a: "",
+    }), false)
 }
 
 /// Product-graph ambiguity detector for a compiled NFA.
@@ -1690,13 +1822,14 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
     }
 
     // 2. IDA Check (polynomial): state p loops on symbol b, reaches distinct q != p (via 0..k steps), q also loops on symbol b
-    let ida_found = false
-    let ida_p: u64 = 0u64
-    let ida_q: u64 = 0u64
-    let ida_sym: u8 = 97u8
-    let ida_mid = ""
+    let ida_fallback_found = false
+    let ida_fb_prefix = ""
+    let ida_fb_pump = ""
+    let ida_fb_suffix = ""
+    let ida_fb_witness = ""
+    let ida_fb_paths: u64 = 0u64
 
-    // Collect self-loop symbols per active state (1-step or 2-step)
+    // Collect 1-step self-loop symbols per active state
     let self_syms: Vec<Vec<u8>> = []
     for _u in 0u64..n {
         self_syms.push([])
@@ -1729,80 +1862,106 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
             }
             for k in 0u64..psyms.len() {
                 let sym = psyms[k]
-                if self_syms[q].contains(sym) {
-                    let (bridge_opt, bridge_limited) = bfs_overlap_bridge(nfa, reps, p, q, sym)
-                    if bridge_limited {
-                        hit_limit = true
-                        limit_reason = "IDA overlap bridge cap exceeded"
+                if !self_syms[q].contains(sym) {
+                    continue
+                }
+                if ida_fallback_found && !is_printable_ascii(sym) {
+                    continue
+                }
+                let (bridge_opt, bridge_limited) = bfs_overlap_bridge(nfa, reps, p, q, sym)
+                if bridge_limited {
+                    hit_limit = true
+                    limit_reason = "IDA overlap bridge cap exceeded"
+                }
+                if bridge_opt is .Some(mid) {
+                    if !mid.is_empty() && !state_loops_on_word(nfa, p, mid) {
+                        continue
                     }
-                    if bridge_opt is .Some(mid) {
-                        if mid.is_empty() || state_loops_on_word(nfa, p, mid) {
-                            let prefer = !ida_found || (!is_printable_ascii(ida_sym) && is_printable_ascii(sym))
-                            if prefer {
-                                ida_found = true
-                                ida_p = p
-                                ida_q = q
-                                ida_sym = sym
-                                ida_mid = mid
-                            }
-                            if is_printable_ascii(ida_sym) {
-                                break
+                    let prefix = match bfs_word(nfa, reps, nfa.start, p, false) {
+                        .Some(w) => w
+                        .None => {
+                            hit_limit = true
+                            limit_reason = "witness synthesis failed: IDA prefix exceeds BFS limit"
+                            continue
+                        }
+                    }
+                    let pb = std.bytes.Bytes.with_capacity(1u64)
+                    pb.push_byte(sym)
+                    let pump = pb.to_str() ?? "a"
+                    let fail_b = pick_non_matching_byte(nfa, q)
+                    let sb = std.bytes.Bytes.with_capacity(1u64)
+                    sb.push_byte(fail_b)
+                    let suffix = sb.to_str() ?? "!"
+                    let witness = "$prefix${repeat_str(pump, 6u64)}$mid${repeat_str(pump, 6u64)}$suffix"
+                    let tail = match bfs_word(nfa, reps, q, nfa.accept, false) {
+                        .Some(w) => w
+                        .None => {
+                            hit_limit = true
+                            limit_reason = "witness synthesis failed: IDA suffix path to accept exceeds BFS limit"
+                            continue
+                        }
+                    }
+                    let check_w = "$prefix${repeat_str(pump, 4u64)}$mid${repeat_str(pump, 4u64)}$tail"
+                    let paths = count_paths_nfa(nfa, check_w, 10000u64)
+                    // If `pump` differs from a bridge char (e.g. `.*a.*a` picking `0` with bridge `a0`),
+                    // try pumping a shared bridge byte to demonstrate true polynomial path multiplicity.
+                    if paths < 2u64 && !mid.is_empty() {
+                        for mi in 0u64..mid.len() {
+                            let mb = mid.byte(mi)
+                            if mb != sym && self_syms[p].contains(mb) && self_syms[q].contains(mb) {
+                                let mbb = std.bytes.Bytes.with_capacity(1u64)
+                                mbb.push_byte(mb)
+                                let mbs = mbb.to_str() ?? "a"
+                                let alt_check = "$prefix${repeat_str(mbs, 8u64)}$tail"
+                                let alt_paths = count_paths_nfa(nfa, alt_check, 10000u64)
+                                if alt_paths >= 2u64 {
+                                    pump = mbs
+                                    witness = "$prefix${repeat_str(pump, 10u64)}$suffix"
+                                    paths = alt_paths
+                                    break
+                                }
                             }
                         }
                     }
-                }
-            }
-            if ida_found && is_printable_ascii(ida_sym) {
-                break
-            }
-        }
-        if ida_found && is_printable_ascii(ida_sym) {
-            break
-        }
-    }
-
-    if ida_found {
-        let prefix = match bfs_word(nfa, reps, nfa.start, ida_p, false) {
-            .Some(w) => w
-            .None => return redos_error(pattern, "witness synthesis failed: IDA prefix exceeds BFS limit", n)
-        }
-        let pb = std.bytes.Bytes.with_capacity(1u64)
-        pb.push_byte(ida_sym)
-        let pump = pb.to_str() ?? "a"
-        let fail_b = pick_non_matching_byte(nfa, ida_q)
-        let sb = std.bytes.Bytes.with_capacity(1u64)
-        sb.push_byte(fail_b)
-        let suffix = sb.to_str() ?? "!"
-        let witness = "$prefix${repeat_str(pump, 6u64)}$ida_mid${repeat_str(pump, 6u64)}$suffix"
-        let tail = match bfs_word(nfa, reps, ida_q, nfa.accept, false) {
-            .Some(w) => w
-            .None => return redos_error(pattern, "witness synthesis failed: IDA suffix path to accept exceeds BFS limit", n)
-        }
-        let check_w = "$prefix${repeat_str(pump, 4u64)}$ida_mid${repeat_str(pump, 4u64)}$tail"
-        let paths = count_paths_nfa(nfa, check_w, 10000u64)
-        // If `pump` differs from a bridge char (e.g. `.*a.*a` picking `0` with bridge `a0`),
-        // try pumping a shared bridge byte to demonstrate true polynomial path multiplicity.
-        if paths < 2u64 && !ida_mid.is_empty() {
-            for mi in 0u64..ida_mid.len() {
-                let mb = ida_mid.byte(mi)
-                if mb != ida_sym && self_syms[ida_p].contains(mb) && self_syms[ida_q].contains(mb) {
-                    let mbb = std.bytes.Bytes.with_capacity(1u64)
-                    mbb.push_byte(mb)
-                    let mbs = mbb.to_str() ?? "a"
-                    let alt_check = "$prefix${repeat_str(mbs, 8u64)}$tail"
-                    let alt_paths = count_paths_nfa(nfa, alt_check, 10000u64)
-                    if alt_paths >= 2u64 {
-                        pump = mbs
-                        witness = "$prefix${repeat_str(pump, 10u64)}$suffix"
-                        paths = alt_paths
-                        break
+                    if paths < 2u64 {
+                        continue
+                    }
+                    if is_printable_ascii(sym) || (pump.len() == 1u64 && is_printable_ascii(pump.byte(0u64))) {
+                        return RedosResult {
+                            ok: true,
+                            error: "",
+                            status: "vulnerable",
+                            inconclusive: false,
+                            pattern: pattern.clone(),
+                            vulnerable: true,
+                            ambiguity: "IDA",
+                            complexity: "polynomial (O(n^2))",
+                            prefix: prefix,
+                            pump: pump,
+                            suffix: suffix,
+                            witness: witness,
+                            witness_paths: paths,
+                            nfa_states: n,
+                            compare_done: false,
+                            relation: "n/a",
+                            diff_a_minus_b: "",
+                            diff_b_minus_a: "",
+                        }
+                    }
+                    if !ida_fallback_found {
+                        ida_fallback_found = true
+                        ida_fb_prefix = prefix
+                        ida_fb_pump = pump
+                        ida_fb_suffix = suffix
+                        ida_fb_witness = witness
+                        ida_fb_paths = paths
                     }
                 }
             }
         }
-        if paths < 2u64 {
-            return redos_error(pattern, "witness verification failed: IDA witness did not exhibit ambiguous paths", n)
-        }
+    }
+
+    if ida_fallback_found {
         return RedosResult {
             ok: true,
             error: "",
@@ -1812,11 +1971,11 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
             vulnerable: true,
             ambiguity: "IDA",
             complexity: "polynomial (O(n^2))",
-            prefix: prefix,
-            pump: pump,
-            suffix: suffix,
-            witness: witness,
-            witness_paths: paths,
+            prefix: ida_fb_prefix,
+            pump: ida_fb_pump,
+            suffix: ida_fb_suffix,
+            witness: ida_fb_witness,
+            witness_paths: ida_fb_paths,
             nfa_states: n,
             compare_done: false,
             relation: "n/a",
@@ -1825,7 +1984,7 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
         }
     }
 
-    // 2b. Multi-char IDA Check (e.g. `(ab)+.*(ab)+`, `(abcd)+.*(abcd)+`):
+    // 2b. Multi-char IDA Check (e.g. `(ab)+.*(ab)+`, `(abcd)+.*(abcd)+`, `a+(aa)+$`, `^(aa)+(aaa)+$`):
     // Only inspect state `p` when at least one distinct cyclic active state `q != p` is reachable from `p`.
     let is_cyclic: Vec<bool> = Vec.filled(max_active, false)
     let reach_cache: Vec<Vec<bool>> = []
@@ -1835,6 +1994,10 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
         is_cyclic[i] = cr[st]
         reach_cache.push(cr)
     }
+    let cw_done: Vec<bool> = Vec.filled(max_active, false)
+    let cw_has: Vec<bool> = Vec.filled(max_active, false)
+    let cw_val: Vec<str> = Vec.filled(max_active, "")
+    let cw_lim: Vec<bool> = Vec.filled(max_active, false)
     for i in 0u64..max_active {
         if !is_cyclic[i] {
             continue
@@ -1850,57 +2013,118 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
         if !has_other_reachable_cycle {
             continue
         }
-        let (cw_opt, cw_limited) = find_short_cycle_word(nfa, reps, p, reach_cache[i].view_of())
-        if cw_opt is .Some(cw) {
+        if !cw_done[i] {
+            let (opt, lim) = find_short_cycle_word(nfa, reps, p, reach_cache[i].view_of())
+            cw_done[i] = true
+            cw_lim[i] = lim
+            if opt is .Some(w) {
+                cw_has[i] = true
+                cw_val[i] = w
+            }
+        }
+        if cw_has[i] {
+            let cw = cw_val[i].clone()
             for j in 0u64..max_active {
-                if i == j {
+                if i == j || !is_cyclic[j] || !reach_cache[j][p] || reach_cache[i][active_states[j]] {
                     continue
                 }
                 let q = active_states[j]
-                if state_cycles_on_word(nfa, q, cw) && word_reaches_state(nfa, p, q, cw) {
-                    let prefix = match bfs_word(nfa, reps, nfa.start, p, false) {
-                        .Some(w) => w
-                        .None => return redos_error(pattern, "witness synthesis failed: multi-char IDA prefix exceeds BFS limit", n)
+                if state_cycles_on_word(nfa, q, cw) {
+                    if word_reaches_state_steps(nfa, p, q, cw) is .Some(min_reps) {
+                        let (res_opt, bfs_lim) = try_multichar_ida(nfa, reps, pattern, n, p, q, cw, min_reps)
+                        if res_opt is .Some(res) {
+                            return res
+                        }
+                        if bfs_lim {
+                            hit_limit = true
+                            limit_reason = "multi-char IDA witness synthesis BFS cap exceeded"
+                        }
+                        continue
                     }
-                    let fail_b = pick_non_matching_byte(nfa, q)
-                    let sb = std.bytes.Bytes.with_capacity(1u64)
-                    sb.push_byte(fail_b)
-                    let suffix = sb.to_str() ?? "!"
-                    let witness = "$prefix${repeat_str(cw, 6u64)}$suffix"
-                    let tail = match bfs_word(nfa, reps, q, nfa.accept, false) {
-                        .Some(w) => w
-                        .None => return redos_error(pattern, "witness synthesis failed: multi-char IDA suffix path to accept exceeds BFS limit", n)
+                }
+                if !cw_done[j] {
+                    let (opt_q, lim_q) = find_short_cycle_word(nfa, reps, q, reach_cache[j].view_of())
+                    cw_done[j] = true
+                    cw_lim[j] = lim_q
+                    if opt_q is .Some(wq) {
+                        cw_has[j] = true
+                        cw_val[j] = wq
                     }
-                    let check_w = "$prefix${repeat_str(cw, 6u64)}$tail"
-                    let paths = count_paths_nfa(nfa, check_w, 10000u64)
-                    if paths < 2u64 {
-                        return redos_error(pattern, "witness verification failed: multi-char IDA witness did not exhibit ambiguous paths", n)
+                }
+                if cw_has[j] {
+                    let cw_q = cw_val[j].clone()
+                    let common = if state_cycles_on_word(nfa, p, cw_q) {
+                        cw_q
+                    } else {
+                        let l1 = cw.len()
+                        let l2 = cw_q.len()
+                        let g = gcd_u64(l1, l2)
+                        let lcm = (l1 / g) * l2
+                        if lcm > 0u64 && lcm <= 30u64 {
+                            let c1 = repeat_str(cw, lcm / l1)
+                            let c2 = repeat_str(cw_q, lcm / l2)
+                            if c1 == c2 { c1 } else { "" }
+                        } else {
+                            ""
+                        }
                     }
-                    return RedosResult {
-                        ok: true,
-                        error: "",
-                        status: "vulnerable",
-                        inconclusive: false,
-                        pattern: pattern.clone(),
-                        vulnerable: true,
-                        ambiguity: "IDA",
-                        complexity: "polynomial (O(n^2))",
-                        prefix: prefix,
-                        pump: cw,
-                        suffix: suffix,
-                        witness: witness,
-                        witness_paths: paths,
-                        nfa_states: n,
-                        compare_done: false,
-                        relation: "n/a",
-                        diff_a_minus_b: "",
-                        diff_b_minus_a: "",
+                    if !common.is_empty() && state_cycles_on_word(nfa, p, common) && state_cycles_on_word(nfa, q, common) {
+                        if word_reaches_state_steps(nfa, p, q, common) is .Some(min_reps) {
+                            let (res_opt, bfs_lim) = try_multichar_ida(nfa, reps, pattern, n, p, q, common, min_reps)
+                            if res_opt is .Some(res) {
+                                return res
+                            }
+                            if bfs_lim {
+                                hit_limit = true
+                                limit_reason = "multi-char IDA witness synthesis BFS cap exceeded"
+                            }
+                        }
+                    }
+                } else if cw_lim[j] {
+                    hit_limit = true
+                    limit_reason = "multi-char IDA cycle cap exceeded"
+                }
+            }
+        } else {
+            if cw_lim[i] {
+                hit_limit = true
+                limit_reason = "multi-char IDA cycle cap exceeded"
+            }
+            if self_syms[p].len() > 0u64 {
+                for j in 0u64..max_active {
+                    if i == j || !is_cyclic[j] || !reach_cache[j][p] || reach_cache[i][active_states[j]] {
+                        continue
+                    }
+                    let q = active_states[j]
+                    if !cw_done[j] {
+                        let (opt_q, lim_q) = find_short_cycle_word(nfa, reps, q, reach_cache[j].view_of())
+                        cw_done[j] = true
+                        cw_lim[j] = lim_q
+                        if opt_q is .Some(wq) {
+                            cw_has[j] = true
+                            cw_val[j] = wq
+                        }
+                    }
+                    if cw_has[j] {
+                        let cw_q = cw_val[j].clone()
+                        if state_cycles_on_word(nfa, p, cw_q) {
+                            if word_reaches_state_steps(nfa, p, q, cw_q) is .Some(min_reps) {
+                                let (res_opt, bfs_lim) = try_multichar_ida(nfa, reps, pattern, n, p, q, cw_q, min_reps)
+                                if res_opt is .Some(res) {
+                                    return res
+                                }
+                                if bfs_lim {
+                                    hit_limit = true
+                                    limit_reason = "multi-char IDA witness synthesis BFS cap exceeded"
+                                }
+                            }
+                        }
+                    } else if cw_lim[j] {
+                        hit_limit = true
+                        limit_reason = "multi-char IDA cycle cap exceeded"
                     }
                 }
             }
-        } else if cw_limited {
-            hit_limit = true
-            limit_reason = "multi-char IDA cycle cap exceeded"
         }
     }
 
@@ -2047,19 +2271,19 @@ priv fn check_equivalence(nfa1: Nfa, nfa2: Nfa) -> (str, str, str) {
         }
     }
 
+    if has_a_not_b && has_b_not_a {
+        return ("incomparable", diff_ab, diff_ba)
+    }
+    if truncated {
+        return ("unknown_limit", diff_ab, diff_ba)
+    }
     if !has_a_not_b && !has_b_not_a {
-        if truncated {
-            return ("unknown_limit", "", "")
-        }
         return ("equivalent", "", "")
     }
     if !has_a_not_b && has_b_not_a {
         return ("subset", "", diff_ba)
     }
-    if has_a_not_b && !has_b_not_a {
-        return ("superset", diff_ab, "")
-    }
-    ("incomparable", diff_ab, diff_ba)
+    ("superset", diff_ab, "")
 }
 
 /// Analyzes regex pattern (and optional second pattern for DFA subset/equivalence check).

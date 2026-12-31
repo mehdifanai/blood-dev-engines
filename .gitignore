@@ -9,6 +9,7 @@
 *.obj
 *.pdb
 .blood-db/
+.blood/
 _site/
 bench/*_blood*
 bench/dev_engines_cli*

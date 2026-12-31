@@ -141,6 +141,113 @@ test "redos_long_prefixes_multichar_eda_and_inconclusive_caps" {
     assert(j_inc.contains("\"status\":\"inconclusive\"") && j_inc.contains("\"inconclusive\":true"))
 }
 
+test "redos_ida_candidate_rejection_and_cycle_multiples" {
+    // Unambiguous patterns where a naive self-loop bridge pair fails verification must return safe, not error.
+    let s1 = analyze_patterns("^.*-\\d+$", "")
+    assert(s1.ok && s1.status == "safe" && !s1.vulnerable && !s1.inconclusive && s1.ambiguity == "none")
+
+    let s2 = analyze_patterns("^.*\\.[a-z]+$", "")
+    assert(s2.ok && s2.status == "safe" && !s2.vulnerable && !s2.inconclusive && s2.ambiguity == "none")
+
+    let s3 = analyze_patterns("^.*/[^/]+$", "")
+    assert(s3.ok && s3.status == "safe" && !s3.vulnerable && !s3.inconclusive && s3.ambiguity == "none")
+
+    let s4 = analyze_patterns("^[\\w.-]+\\.[a-z]{2,}$", "")
+    assert(s4.ok && s4.status == "safe" && !s4.vulnerable && !s4.inconclusive && s4.ambiguity == "none")
+
+    let s5 = analyze_patterns("^[a-z0-9.]+@[a-z0-9.]+\\.[a-z]+$", "")
+    assert(s5.ok && s5.status == "safe" && !s5.vulnerable && !s5.inconclusive && s5.ambiguity == "none")
+
+    // Hidden vulnerabilities behind a non-ambiguous earlier bridge pair must still be found.
+    let h1 = analyze_patterns("^.*-\\d+x\\d+\\d+$", "")
+    assert(h1.ok && h1.status == "vulnerable" && h1.vulnerable && h1.ambiguity == "IDA" && h1.witness_paths >= 2u64)
+    assert(!matches_pattern("^.*-\\d+x\\d+\\d+$", h1.witness))
+
+    let h2 = analyze_patterns("^.*-\\d+(ab)+(ab)+$", "")
+    assert(h2.ok && h2.status == "vulnerable" && h2.vulnerable && h2.ambiguity == "IDA" && h2.witness_paths >= 2u64)
+    assert(!matches_pattern("^.*-\\d+(ab)+(ab)+$", h2.witness))
+
+    // Equivalence check on a pattern with a rejected bridge candidate must succeed cleanly.
+    let eq_j = analyze_json("{\"pattern\":\"^.*-\\\\d+$\",\"compareTo\":\"^.*$\"}")
+    assert(eq_j.contains("\"ok\":true") && eq_j.contains("\"status\":\"safe\"") && eq_j.contains("\"relation\":\"subset\""))
+
+    // Truncated product subset construction must return unknown_limit instead of subset/superset.
+    let eq_trunc = analyze_patterns("a|(b|c)*b(b|c){8}d", "a|e|(b|c)*b(b|c){8}")
+    assert(eq_trunc.ok && eq_trunc.compare_done && eq_trunc.relation == "unknown_limit")
+    let eq_trunc_rev = analyze_patterns("a|e|(b|c)*b(b|c){8}", "a|(b|c)*b(b|c){8}d")
+    assert(eq_trunc_rev.ok && eq_trunc_rev.compare_done && eq_trunc_rev.relation == "unknown_limit")
+
+    // Overlapping cycles of different lengths must not return a false safe verdict.
+    let m1 = analyze_patterns("a+(aa)+$", "")
+    assert(m1.ok && m1.status == "vulnerable" && m1.vulnerable && m1.ambiguity == "IDA" && m1.witness_paths >= 2u64)
+    assert(!matches_pattern("a+(aa)+$", m1.witness))
+
+    let m2 = analyze_patterns("^(aa)+(aaa)+$", "")
+    assert(m2.ok && m2.status == "vulnerable" && m2.vulnerable && m2.ambiguity == "IDA" && m2.witness_paths >= 2u64)
+    assert(!matches_pattern("^(aa)+(aaa)+$", m2.witness))
+
+    // Non-overlapping distinct-length cycles stay safe.
+    let ns1 = analyze_patterns("^a+(ab)+$", "")
+    assert(ns1.ok && ns1.status == "safe" && !ns1.vulnerable && !ns1.inconclusive)
+
+    let ns2 = analyze_patterns("^(aa)+(ab)+$", "")
+    assert(ns2.ok && ns2.status == "safe" && !ns2.vulnerable && !ns2.inconclusive)
+
+    let ns3 = analyze_patterns("^.*-(aa)+$", "")
+    assert(ns3.ok && ns3.status == "safe" && !ns3.vulnerable && !ns3.inconclusive)
+
+    // Bridges requiring >= 3 repetitions of the shared cycle word must still be caught as IDA.
+    let b1 = analyze_patterns("^(aa)+aa(aa)+$", "")
+    assert(b1.ok && b1.status == "vulnerable" && b1.vulnerable && b1.ambiguity == "IDA" && b1.witness_paths >= 2u64)
+    assert(!matches_pattern("^(aa)+aa(aa)+$", b1.witness))
+
+    let b2 = analyze_patterns("^(ab)+ab(ab)+$", "")
+    assert(b2.ok && b2.status == "vulnerable" && b2.vulnerable && b2.ambiguity == "IDA" && b2.witness_paths >= 2u64)
+    assert(!matches_pattern("^(ab)+ab(ab)+$", b2.witness))
+
+    let b3 = analyze_patterns("^(ab)+ababab(ab)+$", "")
+    assert(b3.ok && b3.status == "vulnerable" && b3.vulnerable && b3.ambiguity == "IDA" && b3.witness_paths >= 2u64)
+    assert(!matches_pattern("^(ab)+ababab(ab)+$", b3.witness))
+
+    let b4 = analyze_patterns("^(aa)+aaa(aa)+$", "")
+    assert(b4.ok && b4.status == "vulnerable" && b4.vulnerable && b4.ambiguity == "IDA" && b4.witness_paths >= 2u64)
+    assert(!matches_pattern("^(aa)+aaa(aa)+$", b4.witness))
+
+    let b5 = analyze_patterns("^(aa)+(?:aa){5}(aaa)+$", "")
+    assert(b5.ok && b5.status == "vulnerable" && b5.vulnerable && b5.ambiguity == "IDA" && b5.witness_paths >= 2u64)
+    assert(!matches_pattern("^(aa)+(?:aa){5}(aaa)+$", b5.witness))
+
+    // Whitespace / non-printable multi-char cycles must also be caught as IDA (not false safe).
+    let w1 = analyze_patterns("^\\t+(\\t\\t)+$", "")
+    assert(w1.ok && w1.status == "vulnerable" && w1.vulnerable && w1.ambiguity == "IDA" && w1.witness_paths >= 2u64)
+    assert(!matches_pattern("^\\t+(\\t\\t)+$", w1.witness))
+
+    let w2 = analyze_patterns("^(\\t\\t)+(\\t\\t\\t)+$", "")
+    assert(w2.ok && w2.status == "vulnerable" && w2.vulnerable && w2.ambiguity == "IDA" && w2.witness_paths >= 2u64)
+    assert(!matches_pattern("^(\\t\\t)+(\\t\\t\\t)+$", w2.witness))
+
+    let w3 = analyze_patterns("^\\s+(\\s\\s)+$", "")
+    assert(w3.ok && w3.status == "vulnerable" && w3.vulnerable && w3.ambiguity == "IDA" && w3.witness_paths >= 2u64)
+    assert(!matches_pattern("^\\s+(\\s\\s)+$", w3.witness))
+
+    let w4 = analyze_patterns("^( +)(  )+$", "")
+    assert(w4.ok && w4.status == "vulnerable" && w4.vulnerable && w4.ambiguity == "IDA" && w4.witness_paths >= 2u64)
+    assert(!matches_pattern("^( +)(  )+$", w4.witness))
+
+    // Non-overlapping whitespace cycle stays safe.
+    let w_safe = analyze_patterns("^.*-(?:\\t\\t)+x(?:\\t\\t)+$", "")
+    assert(w_safe.ok && w_safe.status == "safe" && !w_safe.vulnerable && !w_safe.inconclusive)
+
+    // MAX_EDA_PRODUCT = 131072 boundary: 256 states exact, 272 states with cyclic node inconclusive.
+    let p256 = repeat_str("a", 120u64)
+    let eda_256 = analyze_patterns("$p256(a+)+$", "")
+    assert(eda_256.ok && eda_256.nfa_states == 256u64 && eda_256.status == "vulnerable" && eda_256.ambiguity == "EDA")
+
+    let p272 = repeat_str("a", 130u64)
+    let cyc_272 = analyze_patterns("$p272(ab)+$", "")
+    assert(cyc_272.ok && cyc_272.nfa_states == 272u64 && cyc_272.status == "inconclusive" && cyc_272.inconclusive)
+}
+
 test "verify_property_redos_witness_and_matcher_soundness" {
     verify.property(.{ seed: 202633u64, trials: 40u64, name: "redos_eda_witness_ambiguous" }) { mut t =>
         let chars: Vec<str> = ["a", "b", "x", "0"]

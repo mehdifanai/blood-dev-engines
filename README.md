@@ -6,7 +6,7 @@
   <img src="docs/assets/logo-dark.svg" alt="blood-dev-engines" width="420" />
 </picture>
 
-A pure-[Blood](https://blood-lang.org) (`v0.0.28`) multi-package developer-tooling workspace containing **six zero-capability (`caps: []`) engines** — Sugiyama DAG layout (`blood_dagre`), GitHub Actions SARIF security auditing (`blood_gha`), NFA/DFA ReDoS analysis (`blood_redos`), PubGrub CDCL dependency solving (`blood_pubgrub`), WebAssembly binary auditing (`blood_wasm_audit`), and workspace hygiene auditing (`blood_doctor`) — compiled into a single **`0`-import freestanding WebAssembly module (`108.5 KiB` Brotli)**.
+A pure-[Blood](https://blood-lang.org) (`v0.0.28`) multi-package developer-tooling workspace containing **six zero-capability (`caps: []`) engines** — Sugiyama DAG layout (`blood_dagre`), GitHub Actions SARIF security auditing (`blood_gha`), NFA/DFA ReDoS analysis (`blood_redos`), PubGrub CDCL dependency solving (`blood_pubgrub`), WebAssembly binary auditing (`blood_wasm_audit`), and workspace hygiene auditing (`blood_doctor`) — compiled into a single **`0`-import freestanding WebAssembly module (`110.7 KiB` Brotli)**.
 
 [Live Browser Studio](https://mehdifanai.github.io/blood-dev-engines/) · [Packages](#packages) · [Benchmarks](#benchmarks) · [Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
@@ -49,7 +49,7 @@ Additional workspace members:
 
 Measured locally on `Windows x64` (`blood 0.0.28`, `node v24.24.0`, `python 3.15.3`). Full methodology and peer scope caveats are in [bench/README.md](bench/README.md).
 
-**Freestanding WASM size (all 6 engines combined, `--opt z --lto full`):** `339,173 B` raw · `138,849 B` gzip · **`111,110 B` (`108.5 KiB`) Brotli** · `0` host imports.
+**Freestanding WASM size (all 6 engines combined, `--opt z --lto full`):** `345,350 B` raw · `142,021 B` gzip · **`113,401 B` (`110.7 KiB`) Brotli** · `0` host imports.
 
 | Engine (WASM C-ABI) | Median Latency | Throughput | Native CLI Spawn (10 runs) |
 | --- | ---: | ---: | ---: |
@@ -67,7 +67,7 @@ Lighter peer micro-benchmarks (`bench_suite.mjs` & `peer_py.py`): Node.js `v24.2
 ## Quick Start
 
 ```bash
-# Check, lint, and run all 45 unit + randomized pkg/verify property tests
+# Check, lint, and run all 46 unit + randomized pkg/verify property tests
 blood --db .blood-db check --all-errors
 blood --db .blood-db lint
 blood --db .blood-db test --release
