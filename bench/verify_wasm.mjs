@@ -237,6 +237,11 @@ const prodBridgeVulnResults = prodBridgeVulnPats.map(([name, pat]) => [name, pat
 const redosProdSafeA = callJson("redos_analyze", { pattern: "^.*(?:x|ab)(?:[ab]a)+$" });
 const redosProdSafeB = callJson("redos_analyze", { pattern: "^.*(?:x|ab)(?:b[ab])+$" });
 const redosProdSafeDash = callJson("redos_analyze", { pattern: "^.*-(?:[ab][ab])+$" });
+const redosProdSafe35 = callJson("redos_analyze", { pattern: "^(?:aaa)+b(?:aaaaa)+$" });
+const redosProdSafe45 = callJson("redos_analyze", { pattern: "^(?:\\d{4})+-(?:\\d{5})+$" });
+const _capT0 = performance.now();
+const redosProdCap = callJson("redos_analyze", { pattern: "(a{0,50}z{25})*x(a{0,50}z{25})*" });
+const redosProdCapMs = performance.now() - _capT0;
 
 // 4. PubGrub solver
 const pgSat = callJson("pubgrub_solve", {
@@ -375,7 +380,7 @@ const checks = [
   ["redos_ida4_detected", redosIda4.parsed.ok === true && redosIda4.parsed.vulnerable === true && redosIda4.parsed.ambiguity === "IDA" && redosIda4.parsed.witnessPaths >= 2],
   ["redos_lin7_stays_safe", redosLin7.parsed.ok === true && redosLin7.parsed.vulnerable === false && redosLin7.parsed.inconclusive === false && redosLin7.parsed.status === "safe"],
   ["redos_ida8_detected", redosIda8.parsed.ok === true && redosIda8.parsed.vulnerable === true && redosIda8.parsed.inconclusive === false && redosIda8.parsed.status === "vulnerable" && redosIda8.parsed.ambiguity === "IDA" && redosIda8.parsed.witnessPaths >= 2],
-  ["redos_ida13_inconclusive", redosIda13.parsed.ok === true && redosIda13.parsed.vulnerable === false && redosIda13.parsed.inconclusive === true && redosIda13.parsed.status === "inconclusive"],
+  ["redos_ida13_detected", redosIda13.parsed.ok === true && redosIda13.parsed.vulnerable === true && redosIda13.parsed.inconclusive === false && redosIda13.parsed.status === "vulnerable" && redosIda13.parsed.ambiguity === "IDA" && redosIda13.parsed.witnessPaths >= 2],
   ["redos_prefix65_eda_witness", redosPref65.parsed.ok === true && redosPref65.parsed.vulnerable === true && redosPref65.parsed.witness.prefix.startsWith("x".repeat(65)) && redosPref65.parsed.witnessPaths >= 2],
   ["redos_long_cycle_inconclusive", redosInconc.parsed.ok === true && redosInconc.parsed.vulnerable === false && redosInconc.parsed.inconclusive === true && redosInconc.parsed.status === "inconclusive"],
   ["redos_unsupported_escape_b_rejected", redosWordB.parsed.ok === false],
@@ -427,6 +432,9 @@ const checks = [
   ["redos_prod_safe_ab_a", redosProdSafeA.parsed.ok === true && redosProdSafeA.parsed.status === "safe" && redosProdSafeA.parsed.vulnerable === false && redosProdSafeA.parsed.inconclusive === false],
   ["redos_prod_safe_b_ab", redosProdSafeB.parsed.ok === true && redosProdSafeB.parsed.status === "safe" && redosProdSafeB.parsed.vulnerable === false && redosProdSafeB.parsed.inconclusive === false],
   ["redos_prod_safe_dash_abab", redosProdSafeDash.parsed.ok === true && redosProdSafeDash.parsed.status === "safe" && redosProdSafeDash.parsed.vulnerable === false && redosProdSafeDash.parsed.inconclusive === false],
+  ["redos_prod_safe_periodic_3_5", redosProdSafe35.parsed.ok === true && redosProdSafe35.parsed.status === "safe" && redosProdSafe35.parsed.vulnerable === false && redosProdSafe35.parsed.inconclusive === false],
+  ["redos_prod_safe_periodic_4_5", redosProdSafe45.parsed.ok === true && redosProdSafe45.parsed.status === "safe" && redosProdSafe45.parsed.vulnerable === false && redosProdSafe45.parsed.inconclusive === false],
+  ["redos_prod_cap_inconclusive_under_200ms", redosProdCap.parsed.ok === true && redosProdCap.parsed.vulnerable === false && redosProdCap.parsed.inconclusive === true && redosProdCap.parsed.status === "inconclusive" && redosProdCapMs < 200],
   ["pubgrub_sat_verified", pgSat.parsed.ok === true && pgSat.parsed.satisfiable === true && pgSat.parsed.verified === true && pgSat.parsed.solution.foo === "1.0.0"],
   ["pubgrub_unsat_explanation", pgUnsat.parsed.ok === true && pgUnsat.parsed.satisfiable === false && pgUnsat.parsed.status === "unsatisfiable" && pgUnsat.parsed.explanation.includes("version solving failed")],
   ["pubgrub_caret_excludes_next_major_pre", pgPreBound.parsed.ok === true && pgPreBound.parsed.satisfiable === true && pgPreBound.parsed.solution.foo === "1.0.0"],
@@ -500,6 +508,10 @@ if (failed.length > 0) {
     redosProdSafeA: redosProdSafeA.parsed,
     redosProdSafeB: redosProdSafeB.parsed,
     redosProdSafeDash: redosProdSafeDash.parsed,
+    redosProdSafe35: redosProdSafe35.parsed,
+    redosProdSafe45: redosProdSafe45.parsed,
+    redosProdCap: redosProdCap.parsed,
+    redosProdCapMs,
     pgPreBound: pgPreBound.parsed,
     pgCaret0: pgCaret0.parsed,
     pgOverflow: pgOverflow.parsed,

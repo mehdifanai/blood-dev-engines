@@ -6,7 +6,7 @@
   <img src="docs/assets/logo-dark.svg" alt="blood-dev-engines" width="420" />
 </picture>
 
-A pure-[Blood](https://blood-lang.org) (`v0.0.28`) multi-package developer-tooling workspace containing **six zero-capability (`caps: []`) engines** — Sugiyama DAG layout (`blood_dagre`), GitHub Actions SARIF security auditing (`blood_gha`), NFA/DFA ReDoS analysis (`blood_redos`), PubGrub CDCL dependency solving (`blood_pubgrub`), WebAssembly binary auditing (`blood_wasm_audit`), and workspace hygiene auditing (`blood_doctor`) — compiled into a single **`0`-import freestanding WebAssembly module (`113.7 KiB` Brotli)**.
+A pure-[Blood](https://blood-lang.org) (`v0.0.28`) multi-package developer-tooling workspace containing **six zero-capability (`caps: []`) engines** — Sugiyama DAG layout (`blood_dagre`), GitHub Actions SARIF security auditing (`blood_gha`), NFA/DFA ReDoS analysis (`blood_redos`), PubGrub CDCL dependency solving (`blood_pubgrub`), WebAssembly binary auditing (`blood_wasm_audit`), and workspace hygiene auditing (`blood_doctor`) — compiled into a single **`0`-import freestanding WebAssembly module (`114.3 KiB` Brotli)**.
 
 [Live Browser Studio](https://mehdifanai.github.io/blood-dev-engines/) · [Packages](#packages) · [Benchmarks](#benchmarks) · [Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
@@ -49,16 +49,16 @@ Additional workspace members:
 
 Measured locally on `Windows x64` (`blood 0.0.28`, `node v24.24.0`, `python 3.15.3`). Full methodology and peer scope caveats are in [bench/README.md](bench/README.md).
 
-**Freestanding WASM size (all 6 engines combined, `--opt z --lto full`):** `355,492 B` raw · `145,652 B` gzip · **`116,458 B` (`113.7 KiB`) Brotli** · `0` host imports.
+**Freestanding WASM size (all 6 engines combined, `--opt z --lto full`):** `356,430 B` raw · `146,028 B` gzip · **`116,999 B` (`114.3 KiB`) Brotli** · `0` host imports.
 
 | Engine (WASM C-ABI) | Median Latency | Throughput | Native CLI Spawn (10 runs) |
 | --- | ---: | ---: | ---: |
-| `wasm_audit_module` | `1.7 µs` | `588,235 ops/s` | `5.19 ms` |
-| `doctor_audit` | `6.9 µs` | `144,928 ops/s` | `5.40 ms` |
-| `gha_audit` (SARIF 2.1.0) | `12.3 µs` | `81,301 ops/s` | `5.60 ms` |
-| `dagre_layout` (incl. SVG) | `26.7 µs` | `37,453 ops/s` | `5.06 ms` |
-| `redos_analyze` (EDA + witness) | `24.0 µs` | `41,667 ops/s` | `5.29 ms` |
-| `pubgrub_solve` (incl. verify) | `110.1 µs` | `9,083 ops/s` | `5.03 ms` |
+| `wasm_audit_module` | `1.6 µs` | `625,000 ops/s` | `4.50 ms` |
+| `doctor_audit` | `6.8 µs` | `147,059 ops/s` | `5.06 ms` |
+| `gha_audit` (SARIF 2.1.0) | `12.2 µs` | `81,967 ops/s` | `5.14 ms` |
+| `dagre_layout` (incl. SVG) | `26.6 µs` | `37,594 ops/s` | `5.49 ms` |
+| `redos_analyze` (EDA + witness) | `23.0 µs` | `43,478 ops/s` | `4.94 ms` |
+| `pubgrub_solve` (incl. verify) | `111.6 µs` | `8,961 ops/s` | `5.24 ms` |
 
 Lighter peer micro-benchmarks (`bench_suite.mjs` & `peer_py.py`): Node.js `v24.24.0` regex/header scans (`dagre_mini_js` `5.4 µs`, `gha_regex_js` `1.2 µs`, `wasm_header_js` `0.4 µs`) and Python `3.15.3` (`gha_regex_py` `5.2 µs`, `wasm_header_py` `1.3 µs`) omit full Sugiyama routing/SVG, YAML block parsing/SARIF, and import/bloat grading.
 
