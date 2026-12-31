@@ -238,6 +238,71 @@ test "redos_ida_candidate_rejection_and_cycle_multiples" {
     let w_safe = analyze_patterns("^.*-(?:\\t\\t)+x(?:\\t\\t)+$", "")
     assert(w_safe.ok && w_safe.status == "safe" && !w_safe.vulnerable && !w_safe.inconclusive)
 
+    // Multi-char bridges between overlapping self-loops (e.g. `.*ab.*c$`) must be caught as IDA.
+    let mc1 = analyze_patterns("^.*ab.*c$", "")
+    assert(mc1.ok && mc1.status == "vulnerable" && mc1.vulnerable && mc1.ambiguity == "IDA" && mc1.witness_paths >= 2u64)
+    assert(!matches_pattern("^.*ab.*c$", mc1.witness))
+
+    let mc2 = analyze_patterns("^.*foo.*bar$", "")
+    assert(mc2.ok && mc2.status == "vulnerable" && mc2.vulnerable && mc2.ambiguity == "IDA" && mc2.witness_paths >= 2u64)
+    assert(!matches_pattern("^.*foo.*bar$", mc2.witness))
+
+    let mc3 = analyze_patterns("^.*id=.*;$", "")
+    assert(mc3.ok && mc3.status == "vulnerable" && mc3.vulnerable && mc3.ambiguity == "IDA" && mc3.witness_paths >= 2u64)
+    assert(!matches_pattern("^.*id=.*;$", mc3.witness))
+
+    let mc4 = analyze_patterns("^.*<a.*>$", "")
+    assert(mc4.ok && mc4.status == "vulnerable" && mc4.vulnerable && mc4.ambiguity == "IDA" && mc4.witness_paths >= 2u64)
+    assert(!matches_pattern("^.*<a.*>$", mc4.witness))
+
+    let mc5 = analyze_patterns("^.*, .*x$", "")
+    assert(mc5.ok && mc5.status == "vulnerable" && mc5.vulnerable && mc5.ambiguity == "IDA" && mc5.witness_paths >= 2u64)
+    assert(!matches_pattern("^.*, .*x$", mc5.witness))
+
+    let mc6 = analyze_patterns("^.*ab.*ab.*$", "")
+    assert(mc6.ok && mc6.status == "vulnerable" && mc6.vulnerable && mc6.ambiguity == "IDA" && mc6.witness_paths >= 2u64)
+    assert(!matches_pattern("^.*ab.*ab.*$", mc6.witness))
+
+    // Longer bridge restricted to `self_syms[p] ∩ self_syms[q]` must still be found when shortest bridge fails `q`.
+    let sh1 = analyze_patterns("^.*(?:-|ab)[ab]+$", "")
+    assert(sh1.ok && sh1.status == "vulnerable" && sh1.vulnerable && sh1.ambiguity == "IDA" && sh1.witness_paths >= 2u64)
+    assert(!matches_pattern("^.*(?:-|ab)[ab]+$", sh1.witness))
+
+    let sh2 = analyze_patterns("^.*(?:-|a)a+$", "")
+    assert(sh2.ok && sh2.status == "vulnerable" && sh2.vulnerable && sh2.ambiguity == "IDA" && sh2.witness_paths >= 2u64)
+    assert(!matches_pattern("^.*(?:-|a)a+$", sh2.witness))
+
+    // Alternation-loop SCC shared-alphabet bridges (e.g. `(?:a|b|c)+`, `(?:[a-z]|[0-9])+`) must also be caught as IDA.
+    let al1 = analyze_patterns("^.*(?:-|abc)(?:a|b|c)+$", "")
+    assert(al1.ok && al1.status == "vulnerable" && al1.vulnerable && al1.ambiguity == "IDA" && al1.witness_paths >= 2u64)
+    assert(!matches_pattern("^.*(?:-|abc)(?:a|b|c)+$", al1.witness))
+
+    let al2 = analyze_patterns("^.*(?:-|bc)(?:a|b|c)+$", "")
+    assert(al2.ok && al2.status == "vulnerable" && al2.vulnerable && al2.ambiguity == "IDA" && al2.witness_paths >= 2u64)
+    assert(!matches_pattern("^.*(?:-|bc)(?:a|b|c)+$", al2.witness))
+
+    let al3 = analyze_patterns("^.*(?:-|a1)(?:[a-z]|[0-9])+$", "")
+    assert(al3.ok && al3.status == "vulnerable" && al3.vulnerable && al3.ambiguity == "IDA" && al3.witness_paths >= 2u64)
+    assert(!matches_pattern("^.*(?:-|a1)(?:[a-z]|[0-9])+$", al3.witness))
+
+    let al4 = analyze_patterns("^.*(?:-|a_b)(?:[a-z]|_)+$", "")
+    assert(al4.ok && al4.status == "vulnerable" && al4.vulnerable && al4.ambiguity == "IDA" && al4.witness_paths >= 2u64)
+    assert(!matches_pattern("^.*(?:-|a_b)(?:[a-z]|_)+$", al4.witness))
+
+    let al5 = analyze_patterns("^(?:a|b)+(?:-|ab)(?:a|b)+$", "")
+    assert(al5.ok && al5.status == "vulnerable" && al5.vulnerable && al5.ambiguity == "IDA" && al5.witness_paths >= 2u64)
+    assert(!matches_pattern("^(?:a|b)+(?:-|ab)(?:a|b)+$", al5.witness))
+
+    // Non-overlapping controls (including alternation loops) must stay safe.
+    let s1_recheck = analyze_patterns("^.*-\\d+$", "")
+    assert(s1_recheck.ok && s1_recheck.status == "safe" && !s1_recheck.vulnerable && !s1_recheck.inconclusive)
+
+    let al_safe1 = analyze_patterns("^.*-(?:\\d|[a-z])+$", "")
+    assert(al_safe1.ok && al_safe1.status == "safe" && !al_safe1.vulnerable && !al_safe1.inconclusive)
+
+    let al_safe2 = analyze_patterns("^.*(?:-|a1)(?:[a-z]|_)+$", "")
+    assert(al_safe2.ok && al_safe2.status == "safe" && !al_safe2.vulnerable && !al_safe2.inconclusive)
+
     // MAX_EDA_PRODUCT = 131072 boundary: 256 states exact, 272 states with cyclic node inconclusive.
     let p256 = repeat_str("a", 120u64)
     let eda_256 = analyze_patterns("$p256(a+)+$", "")

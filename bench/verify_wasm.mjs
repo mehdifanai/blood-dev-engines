@@ -209,6 +209,21 @@ const redosTab23Cyc = callJson("redos_analyze", { pattern: "^(\\t\\t)+(\\t\\t\\t
 const redosWsCyc = callJson("redos_analyze", { pattern: "^\\s+(\\s\\s)+$" });
 const redosEda256 = callJson("redos_analyze", { pattern: "a".repeat(120) + "(a+)+$" });
 const redosCyc272 = callJson("redos_analyze", { pattern: "a".repeat(130) + "(ab)+$" });
+const redosMcAbC = callJson("redos_analyze", { pattern: "^.*ab.*c$" });
+const redosMcFooBar = callJson("redos_analyze", { pattern: "^.*foo.*bar$" });
+const redosMcId = callJson("redos_analyze", { pattern: "^.*id=.*;$" });
+const redosMcAngle = callJson("redos_analyze", { pattern: "^.*<a.*>$" });
+const redosMcComma = callJson("redos_analyze", { pattern: "^.*, .*x$" });
+const redosMcAbAb = callJson("redos_analyze", { pattern: "^.*ab.*ab.*$" });
+const redosSharedBridgeAb = callJson("redos_analyze", { pattern: "^.*(?:-|ab)[ab]+$" });
+const redosSharedBridgeA = callJson("redos_analyze", { pattern: "^.*(?:-|a)a+$" });
+const redosAltBridgeAbc = callJson("redos_analyze", { pattern: "^.*(?:-|abc)(?:a|b|c)+$" });
+const redosAltBridgeBc = callJson("redos_analyze", { pattern: "^.*(?:-|bc)(?:a|b|c)+$" });
+const redosAltBridgeA1 = callJson("redos_analyze", { pattern: "^.*(?:-|a1)(?:[a-z]|[0-9])+$" });
+const redosAltBridgeAUnderB = callJson("redos_analyze", { pattern: "^.*(?:-|a_b)(?:[a-z]|_)+$" });
+const redosAltBothSides = callJson("redos_analyze", { pattern: "^(?:a|b)+(?:-|ab)(?:a|b)+$" });
+const redosAltSafeDash = callJson("redos_analyze", { pattern: "^.*-(?:\\d|[a-z])+$" });
+const redosAltSafeA1Under = callJson("redos_analyze", { pattern: "^.*(?:-|a1)(?:[a-z]|_)+$" });
 
 // 4. PubGrub solver
 const pgSat = callJson("pubgrub_solve", {
@@ -371,6 +386,21 @@ const checks = [
   ["redos_ws_cycle_1_2_ida", redosWsCyc.parsed.ok === true && redosWsCyc.parsed.vulnerable === true && redosWsCyc.parsed.ambiguity === "IDA" && redosWsCyc.parsed.witnessPaths >= 2],
   ["redos_eda_256_states_exact", redosEda256.parsed.ok === true && redosEda256.parsed.nfaStates === 256 && redosEda256.parsed.vulnerable === true && redosEda256.parsed.ambiguity === "EDA"],
   ["redos_cyc_272_states_inconclusive", redosCyc272.parsed.ok === true && redosCyc272.parsed.nfaStates === 272 && redosCyc272.parsed.status === "inconclusive" && redosCyc272.parsed.inconclusive === true],
+  ["redos_mc_bridge_ab_c_ida", redosMcAbC.parsed.ok === true && redosMcAbC.parsed.vulnerable === true && redosMcAbC.parsed.ambiguity === "IDA" && redosMcAbC.parsed.witnessPaths >= 2],
+  ["redos_mc_bridge_foo_bar_ida", redosMcFooBar.parsed.ok === true && redosMcFooBar.parsed.vulnerable === true && redosMcFooBar.parsed.ambiguity === "IDA" && redosMcFooBar.parsed.witnessPaths >= 2],
+  ["redos_mc_bridge_id_semi_ida", redosMcId.parsed.ok === true && redosMcId.parsed.vulnerable === true && redosMcId.parsed.ambiguity === "IDA" && redosMcId.parsed.witnessPaths >= 2],
+  ["redos_mc_bridge_angle_ida", redosMcAngle.parsed.ok === true && redosMcAngle.parsed.vulnerable === true && redosMcAngle.parsed.ambiguity === "IDA" && redosMcAngle.parsed.witnessPaths >= 2],
+  ["redos_mc_bridge_comma_space_ida", redosMcComma.parsed.ok === true && redosMcComma.parsed.vulnerable === true && redosMcComma.parsed.ambiguity === "IDA" && redosMcComma.parsed.witnessPaths >= 2],
+  ["redos_mc_bridge_ab_ab_ida", redosMcAbAb.parsed.ok === true && redosMcAbAb.parsed.vulnerable === true && redosMcAbAb.parsed.ambiguity === "IDA" && redosMcAbAb.parsed.witnessPaths >= 2],
+  ["redos_shared_bridge_ab_ida", redosSharedBridgeAb.parsed.ok === true && redosSharedBridgeAb.parsed.vulnerable === true && redosSharedBridgeAb.parsed.ambiguity === "IDA" && redosSharedBridgeAb.parsed.witnessPaths >= 2],
+  ["redos_shared_bridge_a_ida", redosSharedBridgeA.parsed.ok === true && redosSharedBridgeA.parsed.vulnerable === true && redosSharedBridgeA.parsed.ambiguity === "IDA" && redosSharedBridgeA.parsed.witnessPaths >= 2],
+  ["redos_alt_bridge_abc_ida", redosAltBridgeAbc.parsed.ok === true && redosAltBridgeAbc.parsed.vulnerable === true && redosAltBridgeAbc.parsed.ambiguity === "IDA" && redosAltBridgeAbc.parsed.witnessPaths >= 2],
+  ["redos_alt_bridge_bc_ida", redosAltBridgeBc.parsed.ok === true && redosAltBridgeBc.parsed.vulnerable === true && redosAltBridgeBc.parsed.ambiguity === "IDA" && redosAltBridgeBc.parsed.witnessPaths >= 2],
+  ["redos_alt_bridge_a1_ida", redosAltBridgeA1.parsed.ok === true && redosAltBridgeA1.parsed.vulnerable === true && redosAltBridgeA1.parsed.ambiguity === "IDA" && redosAltBridgeA1.parsed.witnessPaths >= 2],
+  ["redos_alt_bridge_a_under_b_ida", redosAltBridgeAUnderB.parsed.ok === true && redosAltBridgeAUnderB.parsed.vulnerable === true && redosAltBridgeAUnderB.parsed.ambiguity === "IDA" && redosAltBridgeAUnderB.parsed.witnessPaths >= 2],
+  ["redos_alt_both_sides_ida", redosAltBothSides.parsed.ok === true && redosAltBothSides.parsed.vulnerable === true && redosAltBothSides.parsed.ambiguity === "IDA" && redosAltBothSides.parsed.witnessPaths >= 2],
+  ["redos_alt_safe_dash", redosAltSafeDash.parsed.ok === true && redosAltSafeDash.parsed.status === "safe" && redosAltSafeDash.parsed.vulnerable === false && redosAltSafeDash.parsed.inconclusive === false],
+  ["redos_alt_safe_a1_under", redosAltSafeA1Under.parsed.ok === true && redosAltSafeA1Under.parsed.status === "safe" && redosAltSafeA1Under.parsed.vulnerable === false && redosAltSafeA1Under.parsed.inconclusive === false],
   ["pubgrub_sat_verified", pgSat.parsed.ok === true && pgSat.parsed.satisfiable === true && pgSat.parsed.verified === true && pgSat.parsed.solution.foo === "1.0.0"],
   ["pubgrub_unsat_explanation", pgUnsat.parsed.ok === true && pgUnsat.parsed.satisfiable === false && pgUnsat.parsed.status === "unsatisfiable" && pgUnsat.parsed.explanation.includes("version solving failed")],
   ["pubgrub_caret_excludes_next_major_pre", pgPreBound.parsed.ok === true && pgPreBound.parsed.satisfiable === true && pgPreBound.parsed.solution.foo === "1.0.0"],
@@ -423,6 +453,21 @@ if (failed.length > 0) {
     redosWsCyc: redosWsCyc.parsed,
     redosEda256: redosEda256.parsed,
     redosCyc272: redosCyc272.parsed,
+    redosMcAbC: redosMcAbC.parsed,
+    redosMcFooBar: redosMcFooBar.parsed,
+    redosMcId: redosMcId.parsed,
+    redosMcAngle: redosMcAngle.parsed,
+    redosMcComma: redosMcComma.parsed,
+    redosMcAbAb: redosMcAbAb.parsed,
+    redosSharedBridgeAb: redosSharedBridgeAb.parsed,
+    redosSharedBridgeA: redosSharedBridgeA.parsed,
+    redosAltBridgeAbc: redosAltBridgeAbc.parsed,
+    redosAltBridgeBc: redosAltBridgeBc.parsed,
+    redosAltBridgeA1: redosAltBridgeA1.parsed,
+    redosAltBridgeAUnderB: redosAltBridgeAUnderB.parsed,
+    redosAltBothSides: redosAltBothSides.parsed,
+    redosAltSafeDash: redosAltSafeDash.parsed,
+    redosAltSafeA1Under: redosAltSafeA1Under.parsed,
     pgPreBound: pgPreBound.parsed,
     pgCaret0: pgCaret0.parsed,
     pgOverflow: pgOverflow.parsed,

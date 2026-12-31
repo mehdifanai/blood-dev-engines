@@ -1136,6 +1136,116 @@ priv fn bfs_overlap_bridge(nfa: Nfa, reps: [u8], p: u64, q: u64, sym: u8) -> (Op
     (.None, hit_limit)
 }
 
+/// Searches for a shortest bridging word from `p` to `q` using only bytes in `shared_syms`
+/// (typically `self_syms[p] ∩ self_syms[q]`). Returns `(word_opt, hit_limit)`.
+priv fn bfs_shared_overlap_bridge(nfa: Nfa, shared_syms: [u8], p: u64, q: u64) -> (Option<str>, bool) {
+    if shared_syms.len() == 0u64 {
+        return (.None, false)
+    }
+    let n = nfa.eps.len()
+    let cl = eps_closure_one(nfa, p)
+    if cl.contains(q) {
+        return (.Some(""), false)
+    }
+    let visited: Vec<bool> = Vec.filled(n, false)
+    visited[p] = true
+    let q_state: Vec<u64> = [p]
+    let q_word: Vec<str> = [""]
+    let head: u64 = 0u64
+    let hit_limit = false
+    while head < q_state.len() {
+        let u = q_state[head]
+        let w = q_word[head].clone()
+        head += 1u64
+        if w.len() >= MAX_BRIDGE_LEN {
+            hit_limit = true
+            continue
+        }
+        for r in 0u64..shared_syms.len() {
+            let b = shared_syms[r]
+            let st_list = step_symbol_counts(nfa, u, b)
+            for j in 0u64..st_list.len() {
+                let (nxt, _c) = st_list[j]
+                let wb = std.bytes.Bytes.with_capacity(w.len() + 1u64)
+                wb.push_str(w)
+                wb.push_byte(b)
+                let ws = wb.to_str() ?? "a"
+                if nxt == q {
+                    return (.Some(ws), false)
+                }
+                if !visited[nxt] {
+                    if q_state.len() >= MAX_BRIDGE_QUEUE {
+                        hit_limit = true
+                    } else {
+                        visited[nxt] = true
+                        q_state.push(nxt)
+                        q_word.push(ws)
+                    }
+                }
+            }
+        }
+    }
+    (.None, hit_limit)
+}
+
+/// Collects symbols present on cycle-preserving edges of both `p` and `q` (each target can reach back to its source).
+priv fn collect_shared_loop_syms(
+    adj: [Vec<(u64, u8, u64)>],
+    rev_adj: [Vec<u64>],
+    p: u64,
+    q: u64
+) -> Vec<u8> {
+    let reach_p = states_reaching_target(rev_adj, p)
+    let reach_q = states_reaching_target(rev_adj, q)
+    let p_loop: Vec<u8> = []
+    let prow = adj[p].view_of()
+    for e in 0u64..prow.len() {
+        let (d, b, _c) = prow[e]
+        if reach_p[d] && !p_loop.contains(b) {
+            p_loop.push(b)
+        }
+    }
+    let out: Vec<u8> = []
+    let qrow = adj[q].view_of()
+    for e in 0u64..qrow.len() {
+        let (d, b, _c) = qrow[e]
+        if reach_q[d] && p_loop.contains(b) && !out.contains(b) {
+            out.push(b)
+        }
+    }
+    out
+}
+
+/// Attempts multi-char IDA witness synthesis over a bridge restricted to `alphabet`.
+priv fn try_shared_bridge_ida(
+    nfa: Nfa,
+    reps: [u8],
+    pattern: str,
+    n: u64,
+    p: u64,
+    q: u64,
+    alphabet: [u8]
+) -> (Option<RedosResult>, bool, str) {
+    let (shared_opt, shared_lim) = bfs_shared_overlap_bridge(nfa, alphabet, p, q)
+    if shared_opt is .Some(shared_mid) {
+        if !shared_mid.is_empty() && state_cycles_on_word(nfa, p, shared_mid) && state_cycles_on_word(nfa, q, shared_mid) {
+            if word_reaches_state_steps(nfa, p, q, shared_mid) is .Some(min_reps) {
+                let (res_opt, bfs_lim) = try_multichar_ida(nfa, reps, pattern, n, p, q, shared_mid, min_reps)
+                if res_opt is .Some(res) {
+                    return (.Some(res), false, "")
+                }
+                if bfs_lim {
+                    return (.None, true, "multi-char IDA witness synthesis BFS cap exceeded")
+                }
+            }
+        }
+    }
+    if shared_lim {
+        return (.None, true, "IDA overlap bridge cap exceeded")
+    }
+    (.None, false, "")
+}
+
 /// Complete ReDoS & equivalence analysis output.
 @derive(Show)
 pub struct RedosResult {
@@ -1860,11 +1970,17 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
             if qsyms.len() == 0u64 {
                 continue
             }
-            for k in 0u64..psyms.len() {
-                let sym = psyms[k]
-                if !self_syms[q].contains(sym) {
-                    continue
+            let shared_syms: Vec<u8> = []
+            for sk in 0u64..psyms.len() {
+                if self_syms[q].contains(psyms[sk]) {
+                    shared_syms.push(psyms[sk])
                 }
+            }
+            if shared_syms.len() == 0u64 {
+                continue
+            }
+            for k in 0u64..shared_syms.len() {
+                let sym = shared_syms[k]
                 if ida_fallback_found && !is_printable_ascii(sym) {
                     continue
                 }
@@ -1903,6 +2019,15 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
                     }
                     let check_w = "$prefix${repeat_str(pump, 4u64)}$mid${repeat_str(pump, 4u64)}$tail"
                     let paths = count_paths_nfa(nfa, check_w, 10000u64)
+                    // Reject constant-multiplicity coincidences inside `mid` (e.g. `mid = "-aa"` for `^.*(?:-|ab)[ab]+$`):
+                    // a genuine pumpable IDA witness must strictly increase path count when `pump` grows.
+                    if paths >= 2u64 && paths < 10000u64 && !mid.is_empty() {
+                        let check_w6 = "$prefix${repeat_str(pump, 6u64)}$mid${repeat_str(pump, 6u64)}$tail"
+                        let paths6 = count_paths_nfa(nfa, check_w6, 10000u64)
+                        if paths6 <= paths {
+                            paths = 0u64
+                        }
+                    }
                     // If `pump` differs from a bridge char (e.g. `.*a.*a` picking `0` with bridge `a0`),
                     // try pumping a shared bridge byte to demonstrate true polynomial path multiplicity.
                     if paths < 2u64 && !mid.is_empty() {
@@ -1922,6 +2047,23 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
                                 }
                             }
                         }
+                    }
+                    if paths < 2u64 && !mid.is_empty() {
+                        // Single-symbol pump failed on multi-char bridge `mid`:
+                        // try pumping `mid` itself when both `p` and `q` cycle on it.
+                        if state_cycles_on_word(nfa, p, mid) && state_cycles_on_word(nfa, q, mid) {
+                            if word_reaches_state_steps(nfa, p, q, mid) is .Some(min_reps) {
+                                let (res_opt, bfs_lim) = try_multichar_ida(nfa, reps, pattern, n, p, q, mid, min_reps)
+                                if res_opt is .Some(res) {
+                                    return res
+                                }
+                                if bfs_lim {
+                                    hit_limit = true
+                                    limit_reason = "multi-char IDA witness synthesis BFS cap exceeded"
+                                }
+                            }
+                        }
+                        continue
                     }
                     if paths < 2u64 {
                         continue
@@ -1955,6 +2097,30 @@ priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
                         ida_fb_suffix = suffix
                         ida_fb_witness = witness
                         ida_fb_paths = paths
+                    }
+                }
+            }
+            // After single-symbol and direct multi-char bridge attempts fail on (p, q),
+            // search for a bridge restricted to `self_syms[p] ∩ self_syms[q]`, then
+            // widen to cycle-preserving SCC symbols (e.g. `(?:a|b|c)+` alternation loops).
+            if !ida_fallback_found {
+                let (sh_res, sh_lim, sh_reason) = try_shared_bridge_ida(nfa, reps, pattern, n, p, q, shared_syms.view_of())
+                if sh_res is .Some(res) {
+                    return res
+                }
+                if sh_lim {
+                    hit_limit = true
+                    limit_reason = sh_reason
+                }
+                let shared_loop = collect_shared_loop_syms(adj.view_of(), rev_adj.view_of(), p, q)
+                if shared_loop.len() > shared_syms.len() {
+                    let (lp_res, lp_lim, lp_reason) = try_shared_bridge_ida(nfa, reps, pattern, n, p, q, shared_loop.view_of())
+                    if lp_res is .Some(res) {
+                        return res
+                    }
+                    if lp_lim {
+                        hit_limit = true
+                        limit_reason = lp_reason
                     }
                 }
             }
