@@ -1,0 +1,1413 @@
+namespace blood_pubgrub
+
+pub const VERSION: str = "0.1.0"
+
+/// Semantic version `major.minor.patch` with optional prerelease tag.
+@derive(Show, Eq)
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: str,
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmp_pre_ident(a: str, b: str) -> i32 {
+    if a == b {
+        return 0i32
+    }
+    let a_num = is_ascii_digits(a)
+    let b_num = is_ascii_digits(b)
+    if a_num && b_num {
+        let au = std.num.parse_u64(a) catch {
+            std.Malformed { .. } => 0u64
+            std.Overflow { .. } => 0u64
+        }
+        let bu = std.num.parse_u64(b) catch {
+            std.Malformed { .. } => 0u64
+            std.Overflow { .. } => 0u64
+        }
+        if au != bu {
+            return if au < bu { -1i32 } else { 1i32 }
+        }
+    }
+    if a_num && !b_num {
+        return -1i32
+    }
+    if !a_num && b_num {
+        return 1i32
+    }
+    let la = a.len()
+    let lb = b.len()
+    let m = if la < lb { la } else { lb }
+    for i in 0u64..m {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return if ba < bb { -1i32 } else { 1i32 }
+        }
+    }
+    if la < lb { -1i32 } else { 1i32 }
+}
+
+/// Compares two SemVer values (`-1` if `a < b`, `0` if equal, `1` if `a > b`).
+pub fn cmp_semver(a: SemVer, b: SemVer) -> i32 {
+    if a.major != b.major {
+        return if a.major < b.major { -1i32 } else { 1i32 }
+    }
+    if a.minor != b.minor {
+        return if a.minor < b.minor { -1i32 } else { 1i32 }
+    }
+    if a.patch != b.patch {
+        return if a.patch < b.patch { -1i32 } else { 1i32 }
+    }
+    if a.pre == b.pre {
+        return 0i32
+    }
+    if a.pre.is_empty() {
+        return 1i32
+    }
+    if b.pre.is_empty() {
+        return -1i32
+    }
+    let ap = a.pre.split(".")
+    let bp = b.pre.split(".")
+    let m = if ap.len() < bp.len() { ap.len() } else { bp.len() }
+    for i in 0u64..m {
+        let c = cmp_pre_ident(ap[i], bp[i])
+        if c != 0i32 {
+            return c
+        }
+    }
+    if ap.len() < bp.len() { -1i32 } else { 1i32 }
+}
+
+pub fn format_semver(v: SemVer) -> str {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.push_u64(v.major)
+    b.push_byte(46u8)
+    b.push_u64(v.minor)
+    b.push_byte(46u8)
+    b.push_u64(v.patch)
+    if !v.pre.is_empty() {
+        b.push_byte(45u8)
+        b.push_str(v.pre)
+    }
+    b.to_str() ?? "0.0.0"
+}
+
+pub fn parse_semver(s: str) -> Result<SemVer, str> {
+    let t = s.trim()
+    if t.starts_with("v") || t.starts_with("V") {
+        t = t[1u64..t.len()].clone()
+    }
+    // Strip build metadata (+...)
+    let core = try {
+        let p = t.find("+")?
+        t[0u64..p].clone()
+    } catch {
+        NotFound { .. } => t.clone()
+    }
+    let pre = ""
+    let nums = core.clone()
+    let dash_opt: Option<u64> = try {
+        .Some(core.find("-")?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if dash_opt is .Some(di) {
+        nums = core[0u64..di].clone()
+        pre = core[(di + 1u64)..core.len()].clone()
+    }
+    let parts = nums.split(".")
+    if parts.len() == 0u64 || parts.len() > 3u64 {
+        return .Err("invalid semver '$s'")
+    }
+    let maj = std.num.parse_u64(parts[0u64]) catch {
+        std.Malformed { .. } => return .Err("invalid major version in '$s'")
+        std.Overflow { .. } => return .Err("overflow in major version '$s'")
+    }
+    let min: u64 = if parts.len() >= 2u64 {
+        std.num.parse_u64(parts[1u64]) catch {
+            std.Malformed { .. } => return .Err("invalid minor version in '$s'")
+            std.Overflow { .. } => return .Err("overflow in minor version '$s'")
+        }
+    } else {
+        0u64
+    }
+    let pat: u64 = if parts.len() >= 3u64 {
+        std.num.parse_u64(parts[2u64]) catch {
+            std.Malformed { .. } => return .Err("invalid patch version in '$s'")
+            std.Overflow { .. } => return .Err("overflow in patch version '$s'")
+        }
+    } else {
+        0u64
+    }
+    .Ok(SemVer { major: maj, minor: min, patch: pat, pre: pre })
+}
+
+/// Single contiguous interval over SemVer.
+@derive(Show, Eq)
+pub struct Range {
+    pub has_lo: bool,
+    pub lo: SemVer,
+    pub lo_inc: bool,
+    pub has_hi: bool,
+    pub hi: SemVer,
+    pub hi_inc: bool,
+}
+
+/// Disjoint sorted union of SemVer intervals.
+@derive(Show, Eq)
+pub struct VersionSet {
+    pub ranges: Vec<Range>,
+}
+
+priv fn zero_ver() -> SemVer {
+    SemVer { major: 0u64, minor: 0u64, patch: 0u64, pre: "" }
+}
+
+pub fn vs_empty() -> VersionSet {
+    VersionSet { ranges: [] }
+}
+
+pub fn vs_any() -> VersionSet {
+    VersionSet {
+        ranges: [Range { has_lo: false, lo: zero_ver(), lo_inc: false, has_hi: false, hi: zero_ver(), hi_inc: false }],
+    }
+}
+
+pub fn vs_exact(v: SemVer) -> VersionSet {
+    VersionSet {
+        ranges: [Range { has_lo: true, lo: v.clone(), lo_inc: true, has_hi: true, hi: v.clone(), hi_inc: true }],
+    }
+}
+
+pub fn vs_is_empty(vs: VersionSet) -> bool {
+    vs.ranges.len() == 0u64
+}
+
+pub fn range_contains(r: Range, v: SemVer) -> bool {
+    if r.has_lo {
+        let c = cmp_semver(v, r.lo)
+        if c < 0i32 || (c == 0i32 && !r.lo_inc) {
+            return false
+        }
+    }
+    if r.has_hi {
+        let c = cmp_semver(v, r.hi)
+        if c > 0i32 || (c == 0i32 && !r.hi_inc) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn vs_contains(vs: VersionSet, v: SemVer) -> bool {
+    for i in 0u64..vs.ranges.len() {
+        if vs.ranges.get_view(i)  is .Some(r) {
+            if range_contains(r.to_owned(), v) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn range_valid(r: Range) -> bool {
+    if r.has_lo && r.has_hi {
+        let c = cmp_semver(r.lo, r.hi)
+        if c > 0i32 {
+            return false
+        }
+        if c == 0i32 && !(r.lo_inc && r.hi_inc) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn intersect_range(a: Range, b: Range) -> Option<Range> {
+    let has_lo = a.has_lo || b.has_lo
+    let lo = zero_ver()
+    let lo_inc = false
+    if a.has_lo && b.has_lo {
+        let c = cmp_semver(a.lo, b.lo)
+        if c > 0i32 {
+            lo = a.lo.clone()
+            lo_inc = a.lo_inc
+        } else if c < 0i32 {
+            lo = b.lo.clone()
+            lo_inc = b.lo_inc
+        } else {
+            lo = a.lo.clone()
+            lo_inc = a.lo_inc && b.lo_inc
+        }
+    } else if a.has_lo {
+        lo = a.lo.clone()
+        lo_inc = a.lo_inc
+    } else if b.has_lo {
+        lo = b.lo.clone()
+        lo_inc = b.lo_inc
+    }
+
+    let has_hi = a.has_hi || b.has_hi
+    let hi = zero_ver()
+    let hi_inc = false
+    if a.has_hi && b.has_hi {
+        let c = cmp_semver(a.hi, b.hi)
+        if c < 0i32 {
+            hi = a.hi.clone()
+            hi_inc = a.hi_inc
+        } else if c > 0i32 {
+            hi = b.hi.clone()
+            hi_inc = b.hi_inc
+        } else {
+            hi = a.hi.clone()
+            hi_inc = a.hi_inc && b.hi_inc
+        }
+    } else if a.has_hi {
+        hi = a.hi.clone()
+        hi_inc = a.hi_inc
+    } else if b.has_hi {
+        hi = b.hi.clone()
+        hi_inc = b.hi_inc
+    }
+
+    let r = Range { has_lo: has_lo, lo: lo, lo_inc: lo_inc, has_hi: has_hi, hi: hi, hi_inc: hi_inc }
+    if range_valid(r) { .Some(r) } else { .None }
+}
+
+priv fn cmp_range_lo(a: Range, b: Range) -> i32 {
+    if !a.has_lo && !b.has_lo {
+        return 0i32
+    }
+    if !a.has_lo {
+        return -1i32
+    }
+    if !b.has_lo {
+        return 1i32
+    }
+    let c = cmp_semver(a.lo, b.lo)
+    if c != 0i32 {
+        return c
+    }
+    if a.lo_inc == b.lo_inc { 0i32 } else if a.lo_inc { -1i32 } else { 1i32 }
+}
+
+priv fn can_merge(a: Range, b: Range) -> bool {
+    if !a.has_hi || !b.has_lo {
+        return true
+    }
+    let c = cmp_semver(a.hi, b.lo)
+    if c > 0i32 {
+        return true
+    }
+    c == 0i32 && (a.hi_inc || b.lo_inc)
+}
+
+priv fn normalize_ranges(mut rs: Vec<Range>) -> VersionSet {
+    // Filter valid and insertion-sort by lower bound
+    let clean: Vec<Range> = []
+    for i in 0u64..rs.len() {
+        let r = rs[i].clone()
+        if range_valid(r) {
+            clean.push(r)
+        }
+    }
+    let n = clean.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = clean[i].clone()
+        let j = i
+        while j > 0u64 && cmp_range_lo(clean[j - 1u64], key) > 0i32 {
+            clean[j] = clean[j - 1u64].clone()
+            j -= 1u64
+        }
+        clean[j] = key
+        i += 1u64
+    }
+    let merged: Vec<Range> = []
+    for k in 0u64..clean.len() {
+        let cur = clean[k].clone()
+        if merged.len() == 0u64 {
+            merged.push(cur)
+        } else {
+            let last_idx = merged.len() - 1u64
+            let last = merged[last_idx].clone()
+            if can_merge(last, cur) {
+                let take_cur_hi = if !cur.has_hi {
+                    true
+                } else if !last.has_hi {
+                    false
+                } else {
+                    let c = cmp_semver(cur.hi, last.hi)
+                    c > 0i32 || (c == 0i32 && cur.hi_inc)
+                }
+                if take_cur_hi {
+                    last.has_hi = cur.has_hi
+                    last.hi = cur.hi
+                    last.hi_inc = cur.hi_inc
+                }
+                merged[last_idx] = last
+            } else {
+                merged.push(cur)
+            }
+        }
+    }
+    VersionSet { ranges: merged }
+}
+
+pub fn vs_union(a: VersionSet, b: VersionSet) -> VersionSet {
+    let rs: Vec<Range> = []
+    for i in 0u64..a.ranges.len() {
+        rs.push(a.ranges[i].clone())
+    }
+    for i in 0u64..b.ranges.len() {
+        rs.push(b.ranges[i].clone())
+    }
+    normalize_ranges(mut rs)
+}
+
+pub fn vs_intersect(a: VersionSet, b: VersionSet) -> VersionSet {
+    let rs: Vec<Range> = []
+    for i in 0u64..a.ranges.len() {
+        for j in 0u64..b.ranges.len() {
+            if intersect_range(a.ranges[i], b.ranges[j]) is .Some(ir) {
+                rs.push(ir)
+            }
+        }
+    }
+    normalize_ranges(mut rs)
+}
+
+pub fn vs_complement(a: VersionSet) -> VersionSet {
+    if a.ranges.len() == 0u64 {
+        return vs_any()
+    }
+    let out: Vec<Range> = []
+    let prev_has_lo = false
+    let prev_lo = zero_ver()
+    let prev_lo_inc = false
+    for i in 0u64..a.ranges.len() {
+        let r = a.ranges[i].clone()
+        if r.has_lo {
+            let gap = Range {
+                has_lo: prev_has_lo,
+                lo: prev_lo.clone(),
+                lo_inc: prev_lo_inc,
+                has_hi: true,
+                hi: r.lo.clone(),
+                hi_inc: !r.lo_inc,
+            }
+            if range_valid(gap) {
+                out.push(gap)
+            }
+        }
+        if !r.has_hi {
+            return VersionSet { ranges: out }
+        }
+        prev_has_lo = true
+        prev_lo = r.hi
+        prev_lo_inc = !r.hi_inc
+    }
+    let tail = Range {
+        has_lo: prev_has_lo,
+        lo: prev_lo,
+        lo_inc: prev_lo_inc,
+        has_hi: false,
+        hi: zero_ver(),
+        hi_inc: false,
+    }
+    if range_valid(tail) {
+        out.push(tail)
+    }
+    VersionSet { ranges: out }
+}
+
+pub fn vs_is_subset(a: VersionSet, b: VersionSet) -> bool {
+    vs_is_empty(vs_intersect(a, vs_complement(b)))
+}
+
+pub fn format_vs(vs: VersionSet) -> str {
+    if vs.ranges.len() == 0u64 {
+        return "none"
+    }
+    let b = std.bytes.Bytes.with_capacity(48u64)
+    for i in 0u64..vs.ranges.len() {
+        if i > 0u64 {
+            b.push_str(" || ")
+        }
+        let r = vs.ranges[i].clone()
+        if !r.has_lo && !r.has_hi {
+            b.push_str("*")
+        } else if r.has_lo && r.has_hi && cmp_semver(r.lo, r.hi) == 0i32 && r.lo_inc && r.hi_inc {
+            b.push_str("=")
+            b.push_str(format_semver(r.lo))
+        } else {
+            if r.has_lo {
+                b.push_str(if r.lo_inc { ">=" } else { ">" })
+                b.push_str(format_semver(r.lo))
+            }
+            if r.has_lo && r.has_hi {
+                b.push_str(" ")
+            }
+            if r.has_hi {
+                b.push_str(if r.hi_inc { "<=" } else { "<" })
+                b.push_str(format_semver(r.hi))
+            }
+        }
+    }
+    b.to_str() ?? "*"
+}
+
+priv fn parse_atom_constraint(tok: str) -> Result<VersionSet, str> {
+    let t = tok.trim()
+    if t.is_empty() || t == "*" || t == "x" || t == "X" {
+        return .Ok(vs_any())
+    }
+    if t.starts_with("^") {
+        let v = match parse_semver(t[1u64..t.len()]) {
+            .Ok(x) => x
+            .Err(e) => return .Err(e)
+        }
+        let hi = if v.major > 0u64 {
+            SemVer { major: v.major + 1u64, minor: 0u64, patch: 0u64, pre: "" }
+        } else if v.minor > 0u64 {
+            SemVer { major: 0u64, minor: v.minor + 1u64, patch: 0u64, pre: "" }
+        } else {
+            SemVer { major: 0u64, minor: 0u64, patch: v.patch + 1u64, pre: "" }
+        }
+        return .Ok(VersionSet { ranges: [Range { has_lo: true, lo: v, lo_inc: true, has_hi: true, hi: hi, hi_inc: false }] })
+    }
+    if t.starts_with("~") {
+        let v = match parse_semver(t[1u64..t.len()]) {
+            .Ok(x) => x
+            .Err(e) => return .Err(e)
+        }
+        let hi = SemVer { major: v.major, minor: v.minor + 1u64, patch: 0u64, pre: "" }
+        return .Ok(VersionSet { ranges: [Range { has_lo: true, lo: v, lo_inc: true, has_hi: true, hi: hi, hi_inc: false }] })
+    }
+    if t.starts_with(">=") {
+        let v = match parse_semver(t[2u64..t.len()]) {
+            .Ok(x) => x
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(VersionSet { ranges: [Range { has_lo: true, lo: v, lo_inc: true, has_hi: false, hi: zero_ver(), hi_inc: false }] })
+    }
+    if t.starts_with("<=") {
+        let v = match parse_semver(t[2u64..t.len()]) {
+            .Ok(x) => x
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(VersionSet { ranges: [Range { has_lo: false, lo: zero_ver(), lo_inc: false, has_hi: true, hi: v, hi_inc: true }] })
+    }
+    if t.starts_with(">") {
+        let v = match parse_semver(t[1u64..t.len()]) {
+            .Ok(x) => x
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(VersionSet { ranges: [Range { has_lo: true, lo: v, lo_inc: false, has_hi: false, hi: zero_ver(), hi_inc: false }] })
+    }
+    if t.starts_with("<") {
+        let v = match parse_semver(t[1u64..t.len()]) {
+            .Ok(x) => x
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(VersionSet { ranges: [Range { has_lo: false, lo: zero_ver(), lo_inc: false, has_hi: true, hi: v, hi_inc: false }] })
+    }
+    if t.starts_with("=") {
+        let v = match parse_semver(t[1u64..t.len()]) {
+            .Ok(x) => x
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(vs_exact(v))
+    }
+    // Wildcard like 1.x or 1.2.*
+    if t.ends_with(".x") || t.ends_with(".*") || t.ends_with(".X") {
+        let prefix = t[0u64..(t.len() - 2u64)].clone()
+        let parts = prefix.split(".")
+        if parts.len() == 1u64 {
+            let maj = std.num.parse_u64(parts[0u64]) catch {
+                std.Malformed { .. } => return .Err("bad wildcard '$t'")
+                std.Overflow { .. } => return .Err("overflow '$t'")
+            }
+            return .Ok(VersionSet {
+                ranges: [Range {
+                    has_lo: true, lo: SemVer { major: maj, minor: 0u64, patch: 0u64, pre: "" }, lo_inc: true,
+                    has_hi: true, hi: SemVer { major: maj + 1u64, minor: 0u64, patch: 0u64, pre: "" }, hi_inc: false,
+                }],
+            })
+        }
+        if parts.len() == 2u64 {
+            let maj = std.num.parse_u64(parts[0u64]) catch {
+                std.Malformed { .. } => return .Err("bad wildcard '$t'")
+                std.Overflow { .. } => return .Err("overflow '$t'")
+            }
+            let min = std.num.parse_u64(parts[1u64]) catch {
+                std.Malformed { .. } => return .Err("bad wildcard '$t'")
+                std.Overflow { .. } => return .Err("overflow '$t'")
+            }
+            return .Ok(VersionSet {
+                ranges: [Range {
+                    has_lo: true, lo: SemVer { major: maj, minor: min, patch: 0u64, pre: "" }, lo_inc: true,
+                    has_hi: true, hi: SemVer { major: maj, minor: min + 1u64, patch: 0u64, pre: "" }, hi_inc: false,
+                }],
+            })
+        }
+    }
+    let v = match parse_semver(t) {
+        .Ok(x) => x
+        .Err(e) => return .Err(e)
+    }
+    .Ok(vs_exact(v))
+}
+
+/// Parses a compound constraint (`^1.2.0`, `>=1.0.0 <2.0.0`, `1.0.0, <1.5.0`, `1.x || 2.x`).
+pub fn parse_constraint(expr: str) -> Result<VersionSet, str> {
+    let t = expr.trim()
+    if t.is_empty() || t == "*" {
+        return .Ok(vs_any())
+    }
+    let ors = t.split("||")
+    let union_vs = vs_empty()
+    for i in 0u64..ors.len() {
+        let clause = ors[i].replace(",", " ")
+        let toks = clause.split(" ")
+        let clause_vs = vs_any()
+        let saw_tok = false
+        for j in 0u64..toks.len() {
+            let tk = toks[j].trim()
+            if tk.is_empty() {
+                continue
+            }
+            saw_tok = true
+            let avs = match parse_atom_constraint(tk) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            clause_vs = vs_intersect(clause_vs, avs)
+        }
+        if saw_tok {
+            union_vs = vs_union(union_vs, clause_vs)
+        }
+    }
+    .Ok(union_vs)
+}
+
+/// Dependency requirement edge emitted by a registry for `(pkg, version)`.
+@derive(Show)
+pub struct PkgReq {
+    pub name: str,
+    pub constraint: VersionSet,
+}
+
+/// Stored release record for `InMemoryRegistryCap`.
+@derive(Show)
+pub struct ReleaseEntry {
+    pub version: SemVer,
+    pub deps: Vec<PkgReq>,
+}
+
+/// Stored package entry for `InMemoryRegistryCap`.
+@derive(Show)
+pub struct RegistryEntry {
+    pub name: str,
+    pub releases: Vec<ReleaseEntry>,
+}
+
+/// Pure algebraic effect abstracting package registry lookups during PubGrub resolution.
+pub service RegistryCap {
+    fn versions(pkg: str) -> Vec<SemVer>
+    fn deps(pkg: str, ver: SemVer) -> Vec<PkgReq>
+}
+
+/// Pure in-memory `RegistryCap` handler backed by parsed package records.
+pub layer InMemoryRegistryCap(entries: Vec<RegistryEntry>): RegistryCap {
+    fn versions(pkg: str) -> Vec<SemVer> {
+        let out: Vec<SemVer> = []
+        for i in 0u64..entries.len() {
+            if entries.get_view(i)  is .Some(e) {
+                if e.name == pkg {
+                    for j in 0u64..e.releases.len() {
+                        if e.releases.get_view(j)  is .Some(rel) {
+                            out.push(rel.version.clone())
+                        }
+                    }
+                    return out
+                }
+            }
+        }
+        out
+    }
+
+    fn deps(pkg: str, ver: SemVer) -> Vec<PkgReq> {
+        for i in 0u64..entries.len() {
+            if entries.get_view(i)  is .Some(e) {
+                if e.name == pkg {
+                    for j in 0u64..e.releases.len() {
+                        if e.releases.get_view(j)  is .Some(rel) {
+                            if cmp_semver(rel.version, ver) == 0i32 {
+                                let out: Vec<PkgReq> = []
+                                for k in 0u64..rel.deps.len() {
+                                    if rel.deps.get_view(k)  is .Some(d) {
+                                        out.push(d.to_owned())
+                                    }
+                                }
+                                return out
+                            }
+                        }
+                    }
+                    return []
+                }
+            }
+        }
+        []
+    }
+}
+
+/// Single term inside a PubGrub incompatibility.
+/// `positive == true` means "package must be in `set`"; `false` means "package must NOT be in `set`".
+@derive(Show)
+struct Term {
+    pub pkg: str,
+    pub positive: bool,
+    pub set: VersionSet,
+}
+
+@derive(Show)
+struct Incompatibility {
+    pub terms: Vec<Term>,
+    pub cause_kind: u8,
+    // 0=root, 1=dependency, 2=no_versions, 3=conflict
+    pub cause_a: u64,
+    pub cause_b: u64,
+    pub note: str,
+}
+
+@derive(Show)
+struct Assignment {
+    pub pkg: str,
+    pub positive: bool,
+    pub set: VersionSet,
+    pub is_decision: bool,
+    pub cause: u64,
+    pub level: u64,
+}
+
+/// Resolved package version pair.
+@derive(Show)
+pub struct ResolvedPkg {
+    pub name: str,
+    pub version: SemVer,
+}
+
+/// Complete PubGrub solver result.
+@derive(Show)
+pub struct SolveResult {
+    pub ok: bool,
+    pub error: str,
+    pub satisfiable: bool,
+    pub solution: Vec<ResolvedPkg>,
+    pub explanation: str,
+    pub steps: u64,
+    pub learned_count: u64,
+}
+
+priv fn term_effective_set(t: Term) -> VersionSet {
+    if t.positive { t.set.clone() } else { vs_complement(t.set) }
+}
+
+priv fn negate_term(t: Term) -> Term {
+    Term { pkg: t.pkg.clone(), positive: !t.positive, set: t.set.clone() }
+}
+
+priv fn pkg_constraints(assigns: [Assignment], pkg: str) -> (bool, VersionSet) {
+    let has_pos = false
+    let acc = vs_any()
+    for i in 0u64..assigns.len() {
+        let a = assigns[i]
+        if a.pkg == pkg {
+            if a.positive {
+                has_pos = true
+                acc = vs_intersect(acc, a.set)
+            } else {
+                acc = vs_intersect(acc, vs_complement(a.set))
+            }
+        }
+    }
+    (has_pos, acc)
+}
+
+priv fn intersect_pkg_constraints(assigns: [Assignment], pkg: str) -> VersionSet {
+    let (_hp, acc) = pkg_constraints(assigns, pkg)
+    acc
+}
+
+/// Checks if `assigns` satisfies, contradicts, or is inconclusive on `term`.
+/// Accounts for package presence/absence so `not (pkg *)` stays inconclusive until `pkg` is constrained.
+/// Returns `1` (satisfied), `-1` (contradicted), `0` (inconclusive).
+priv fn term_relation(assigns: [Assignment], t: Term) -> i32 {
+    let (has_pos, allowed) = pkg_constraints(assigns, t.pkg)
+    if has_pos {
+        let want = term_effective_set(t)
+        if vs_is_subset(allowed, want) {
+            return 1i32
+        }
+        if vs_is_empty(vs_intersect(allowed, want)) {
+            return -1i32
+        }
+        return 0i32
+    }
+    // Package may still be absent or take any version in `allowed`.
+    if t.positive {
+        if vs_is_empty(vs_intersect(allowed, t.set)) { -1i32 } else { 0i32 }
+    } else {
+        if vs_is_empty(vs_intersect(allowed, t.set)) { 1i32 } else { 0i32 }
+    }
+}
+
+priv fn term_to_abs_set(t: Term) -> (bool, VersionSet) {
+    if t.positive {
+        (false, t.set.clone())
+    } else {
+        (true, vs_complement(t.set))
+    }
+}
+
+priv fn abs_set_to_term(pkg: str, inc_abs: bool, s: VersionSet) -> Term {
+    if inc_abs {
+        Term { pkg: pkg.clone(), positive: false, set: vs_complement(s) }
+    } else {
+        Term { pkg: pkg.clone(), positive: true, set: s.clone() }
+    }
+}
+
+priv fn has_decision(assigns: [Assignment], pkg: str) -> Option<SemVer> {
+    for i in 0u64..assigns.len() {
+        let a = assigns[i]
+        if a.pkg == pkg && a.is_decision && a.set.ranges.len() == 1u64 {
+            return .Some(a.set.ranges[0u64].lo.clone())
+        }
+    }
+    .None
+}
+
+priv fn format_term(t: Term) -> str {
+    let vs_txt = format_vs(t.set)
+    if t.positive {
+        "${t.pkg} $vs_txt"
+    } else {
+        "not (${t.pkg} $vs_txt)"
+    }
+}
+
+priv fn format_incomp(ic: Incompatibility) -> str {
+    if ic.terms.len() == 0u64 {
+        return "version solving failed"
+    }
+    if !ic.note.is_empty() {
+        return ic.note.clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str("{")
+    for i in 0u64..ic.terms.len() {
+        if i > 0u64 {
+            b.push_str(", ")
+        }
+        b.push_str(format_term(ic.terms[i]))
+    }
+    b.push_str("}")
+    b.to_str() ?? "{}"
+}
+
+priv fn build_explanation(incomps: [Incompatibility], id: u64, depth: u64, mut lines: Vec<str>) {
+    if depth > 12u64 || id >= incomps.len() {
+        return
+    }
+    let ic = incomps[id].clone()
+    let pad = std.bytes.Bytes.with_capacity(depth * 2u64)
+    for _i in 0u64..depth {
+        pad.push_str("  ")
+    }
+    let pfx = pad.to_str() ?? ""
+    if ic.cause_kind == 3u8 {
+        lines.push("${pfx}Because ${format_incomp(incomps[ic.cause_a])}")
+        lines.push("${pfx}and ${format_incomp(incomps[ic.cause_b])},")
+        if ic.terms.len() == 0u64 {
+            lines.push("${pfx}version solving failed (unsatisfiable constraints).")
+        } else {
+            lines.push("${pfx}derived incompatibility ${format_incomp(ic)}.")
+        }
+        build_explanation(incomps, ic.cause_a, depth + 1u64, mut lines)
+        build_explanation(incomps, ic.cause_b, depth + 1u64, mut lines)
+    } else {
+        lines.push("${pfx}- ${format_incomp(ic)}")
+    }
+}
+
+/// Solves dependency resolution for `(root, root_ver)` using PubGrub CDCL over `RegistryCap`.
+pub fn solve(root: str, root_ver: SemVer) -> SolveResult needs { RegistryCap } {
+    let incomps: Vec<Incompatibility> = []
+    let assigns: Vec<Assignment> = []
+    let level: u64 = 0u64
+    let steps: u64 = 0u64
+    let learned_count: u64 = 0u64
+
+    // Root incompatibility: NOT(root == root_ver) is forbidden
+    incomps.push(Incompatibility {
+        terms: [Term { pkg: root.clone(), positive: false, set: vs_exact(root_ver) }],
+        cause_kind: 0u8,
+        cause_a: 0u64,
+        cause_b: 0u64,
+        note: "root requires $root =${format_semver(root_ver)}",
+    })
+
+    let max_steps: u64 = 512u64
+    let unsat_id: Option<u64> = .None
+
+    while steps < max_steps && unsat_id.is_none() {
+        steps += 1u64
+
+        // Unit propagation loop
+        let changed = true
+        let conflict_id: Option<u64> = .None
+        while changed && conflict_id.is_none() {
+            changed = false
+            for idx in 0u64..incomps.len() {
+                let ic = incomps[idx].clone()
+                let inconc_idx: Option<u64> = .None
+                let inconc_count: u64 = 0u64
+                let contradicted = false
+                for ti in 0u64..ic.terms.len() {
+                    let rel = term_relation(assigns.view_of(), ic.terms[ti])
+                    if rel == -1i32 {
+                        contradicted = true
+                        break
+                    } else if rel == 0i32 {
+                        inconc_count += 1u64
+                        inconc_idx = .Some(ti)
+                    }
+                }
+                if contradicted {
+                    continue
+                }
+                if inconc_count == 0u64 {
+                    conflict_id = .Some(idx)
+                    break
+                }
+                if inconc_count == 1u64 {
+                    if inconc_idx is .Some(ui) {
+                        let neg = negate_term(ic.terms[ui])
+                        assigns.push(Assignment {
+                            pkg: neg.pkg,
+                            positive: neg.positive,
+                            set: neg.set,
+                            is_decision: false,
+                            cause: idx,
+                            level: level,
+                        })
+                        changed = true
+                    }
+                }
+            }
+        }
+
+        // Conflict resolution (CDCL backjumping)
+        if conflict_id is .Some(cid) {
+            let cur_id = cid
+            let resolving = true
+            while resolving {
+                let cur_ic = incomps[cur_id].clone()
+                if cur_ic.terms.len() == 0u64 {
+                    unsat_id = .Some(cur_id)
+                    resolving = false
+                    break
+                }
+                // Check if only root-level incompatible terms remain; pick strictly LATEST satisfier `ai`
+                let all_lvl0 = true
+                let sat_idx: Option<u64> = .None
+                let sat_ai: u64 = 0u64
+                let sat_lvl: u64 = 0u64
+                let sat_pkg = ""
+                let term_lvls: Vec<u64> = []
+                let term_ais: Vec<u64> = []
+
+                for ti in 0u64..cur_ic.terms.len() {
+                    let t = cur_ic.terms[ti].clone()
+                    let prefix: Vec<Assignment> = []
+                    let found_ai: u64 = 0u64
+                    let found_lvl: u64 = 0u64
+                    for ai in 0u64..assigns.len() {
+                        prefix.push(assigns[ai].clone())
+                        if term_relation(prefix.view_of(), t) == 1i32 {
+                            found_ai = ai
+                            found_lvl = assigns[ai].level
+                            break
+                        }
+                    }
+                    term_lvls.push(found_lvl)
+                    term_ais.push(found_ai)
+                    if found_lvl > 0u64 {
+                        all_lvl0 = false
+                    }
+                    if sat_idx.is_none() || found_ai > sat_ai {
+                        sat_idx = .Some(found_ai)
+                        sat_ai = found_ai
+                        sat_lvl = found_lvl
+                        sat_pkg = t.pkg.clone()
+                    }
+                }
+                let prev_lvl: u64 = 0u64
+                for ti in 0u64..term_lvls.len() {
+                    if term_ais[ti] != sat_ai && term_lvls[ti] > prev_lvl {
+                        prev_lvl = term_lvls[ti]
+                    }
+                }
+                let _sat_lvl_used = sat_lvl
+
+                if all_lvl0 || sat_idx.is_none() {
+                    let empty_id = incomps.len()
+                    incomps.push(Incompatibility {
+                        terms: [],
+                        cause_kind: 3u8,
+                        cause_a: cur_id,
+                        cause_b: 0u64,
+                        note: "",
+                    })
+                    unsat_id = .Some(empty_id)
+                    resolving = false
+                    break
+                }
+
+                let ai = sat_idx ?? 0u64
+                let sat_assign = assigns[ai].clone()
+                if sat_assign.is_decision && prev_lvl < sat_lvl {
+                    // Backjump to `prev_lvl` and derive negated decision as unit clause
+                    let kept: Vec<Assignment> = []
+                    for k in 0u64..assigns.len() {
+                        if assigns[k].level <= prev_lvl {
+                            kept.push(assigns[k].clone())
+                        }
+                    }
+                    assigns = kept
+                    level = prev_lvl
+                    resolving = false
+                } else {
+                    // Sound PubGrub resolution over `sat_pkg` preserving partial-overlap remainder
+                    let cause_ic = incomps[sat_assign.cause].clone()
+                    let merged_terms: Vec<Term> = []
+                    let pkg_map_set: Map<str, VersionSet> = Map.new()
+                    let pkg_map_abs: Map<str, bool> = Map.new()
+                    let cur_sat_abs = false
+                    let cur_sat_set = vs_any()
+                    let has_cur_sat = false
+                    let cause_sat_abs = false
+                    let cause_sat_set = vs_any()
+                    let has_cause_sat = false
+
+                    for ti in 0u64..cur_ic.terms.len() {
+                        let t = cur_ic.terms[ti].clone()
+                        let (ta, ts) = term_to_abs_set(t)
+                        if t.pkg == sat_pkg {
+                            if !has_cur_sat {
+                                cur_sat_abs = ta
+                                cur_sat_set = ts
+                                has_cur_sat = true
+                            } else {
+                                cur_sat_abs = cur_sat_abs && ta
+                                cur_sat_set = vs_intersect(cur_sat_set, ts)
+                            }
+                            continue
+                        }
+                        if pkg_map_set.lookup(t.pkg) is .Some(ex) {
+                            let ea = pkg_map_abs.lookup(t.pkg) ?? false
+                            pkg_map_set.insert(t.pkg.clone(), vs_intersect(ex, ts))
+                            pkg_map_abs.insert(t.pkg, ea && ta)
+                        } else {
+                            pkg_map_set.insert(t.pkg.clone(), ts)
+                            pkg_map_abs.insert(t.pkg, ta)
+                        }
+                    }
+                    for ti in 0u64..cause_ic.terms.len() {
+                        let t = cause_ic.terms[ti].clone()
+                        let (ta, ts) = term_to_abs_set(t)
+                        if t.pkg == sat_pkg {
+                            if !has_cause_sat {
+                                cause_sat_abs = ta
+                                cause_sat_set = ts
+                                has_cause_sat = true
+                            } else {
+                                cause_sat_abs = cause_sat_abs && ta
+                                cause_sat_set = vs_intersect(cause_sat_set, ts)
+                            }
+                            continue
+                        }
+                        if pkg_map_set.lookup(t.pkg) is .Some(ex) {
+                            let ea = pkg_map_abs.lookup(t.pkg) ?? false
+                            pkg_map_set.insert(t.pkg.clone(), vs_intersect(ex, ts))
+                            pkg_map_abs.insert(t.pkg, ea && ta)
+                        } else {
+                            pkg_map_set.insert(t.pkg.clone(), ts)
+                            pkg_map_abs.insert(t.pkg, ta)
+                        }
+                    }
+                    // Keep `sat_pkg` remainder whenever cur_sat ∪ cause_sat != full universe (including absent)
+                    if has_cur_sat && has_cause_sat {
+                        let u_abs = cur_sat_abs || cause_sat_abs
+                        let u_set = vs_union(cur_sat_set, cause_sat_set)
+                        let covers_all = u_abs && vs_is_empty(vs_complement(u_set))
+                        if !covers_all {
+                            if pkg_map_set.lookup(sat_pkg) is .Some(ex) {
+                                let ea = pkg_map_abs.lookup(sat_pkg) ?? false
+                                pkg_map_set.insert(sat_pkg.clone(), vs_intersect(ex, u_set))
+                                pkg_map_abs.insert(sat_pkg.clone(), ea && u_abs)
+                            } else {
+                                pkg_map_set.insert(sat_pkg.clone(), u_set)
+                                pkg_map_abs.insert(sat_pkg.clone(), u_abs)
+                            }
+                        }
+                    }
+                    let keys = pkg_map_set.keys_view()
+                    for ki in 0u64..keys.len() {
+                        let kp = keys[ki].clone()
+                        if pkg_map_set.lookup(kp) is .Some(vs) {
+                            let inc_abs = pkg_map_abs.lookup(kp) ?? false
+                            merged_terms.push(abs_set_to_term(kp, inc_abs, vs))
+                        }
+                    }
+                    let new_id = incomps.len()
+                    incomps.push(Incompatibility {
+                        terms: merged_terms,
+                        cause_kind: 3u8,
+                        cause_a: cur_id,
+                        cause_b: sat_assign.cause,
+                        note: "",
+                    })
+                    learned_count += 1u64
+                    cur_id = new_id
+                }
+            }
+            continue
+        }
+
+        // Decision step: collect all positively referenced packages without a decision
+        let candidates: Vec<str> = []
+        for ai in 0u64..assigns.len() {
+            let p = assigns[ai].pkg.clone()
+            if !candidates.contains(p) && has_decision(assigns.view_of(), p).is_none() {
+                let cur_vs = intersect_pkg_constraints(assigns.view_of(), p)
+                if !vs_is_empty(cur_vs) && assigns[ai].positive {
+                    candidates.push(p)
+                }
+            }
+        }
+        if candidates.len() == 0u64 {
+            // All packages decided and propagated with zero conflicts!
+            let sol: Vec<ResolvedPkg> = []
+            for ai in 0u64..assigns.len() {
+                let a = assigns[ai].clone()
+                if a.is_decision && a.set.ranges.len() == 1u64 {
+                    sol.push(ResolvedPkg { name: a.pkg.clone(), version: a.set.ranges[0u64].lo.clone() })
+                }
+            }
+            return SolveResult {
+                ok: true,
+                error: "",
+                satisfiable: true,
+                solution: sol,
+                explanation: "",
+                steps: steps,
+                learned_count: learned_count,
+            }
+        }
+
+        // Pick candidate with fewest matching versions (MRV heuristic)
+        let best_pkg = candidates[0u64].clone()
+        let best_count: u64 = 999999u64
+        let best_ver: Option<SemVer> = .None
+        for ci in 0u64..candidates.len() {
+            let pkg = candidates[ci].clone()
+            let cur_vs = intersect_pkg_constraints(assigns.view_of(), pkg)
+            let avail = RegistryCap.versions(pkg)
+            let match_count: u64 = 0u64
+            let top_ver: Option<SemVer> = .None
+            for vi in 0u64..avail.len() {
+                let v = avail[vi].clone()
+                if vs_contains(cur_vs, v) {
+                    match_count += 1u64
+                    if top_ver is .Some(tv) {
+                        if cmp_semver(v, tv) > 0i32 {
+                            top_ver = .Some(v)
+                        }
+                    } else {
+                        top_ver = .Some(v)
+                    }
+                }
+            }
+            if match_count < best_count {
+                best_count = match_count
+                best_pkg = pkg
+                best_ver = top_ver
+            }
+        }
+
+        if best_ver is .Some(chosen) {
+            // Record dependency incompatibilities for chosen version first
+            let reqs = RegistryCap.deps(best_pkg, chosen)
+            for ri in 0u64..reqs.len() {
+                let req = reqs[ri].clone()
+                let note = "$best_pkg =${format_semver(chosen)} depends on ${req.name} ${format_vs(req.constraint)}"
+                incomps.push(Incompatibility {
+                    terms: [
+                        Term { pkg: best_pkg.clone(), positive: true, set: vs_exact(chosen) },
+                        Term { pkg: req.name, positive: false, set: req.constraint },
+                    ],
+                    cause_kind: 1u8,
+                    cause_a: 0u64,
+                    cause_b: 0u64,
+                    note: note,
+                })
+            }
+            level += 1u64
+            assigns.push(Assignment {
+                pkg: best_pkg,
+                positive: true,
+                set: vs_exact(chosen),
+                is_decision: true,
+                cause: 0u64,
+                level: level,
+            })
+        } else {
+            // No matching version exists for best_pkg under current constraint
+            let cur_vs = intersect_pkg_constraints(assigns.view_of(), best_pkg)
+            let note = "no version of $best_pkg satisfies ${format_vs(cur_vs)}"
+            incomps.push(Incompatibility {
+                terms: [Term { pkg: best_pkg, positive: true, set: cur_vs }],
+                cause_kind: 2u8,
+                cause_a: 0u64,
+                cause_b: 0u64,
+                note: note,
+            })
+        }
+    }
+
+    let lines: Vec<str> = []
+    if unsat_id is .Some(uid) {
+        build_explanation(incomps.view_of(), uid, 0u64, mut lines)
+    } else {
+        lines.push("solver step budget exceeded")
+    }
+    let expl = std.text.join(lines, "\n")
+    SolveResult {
+        ok: true,
+        error: "",
+        satisfiable: false,
+        solution: [],
+        explanation: expl,
+        steps: steps,
+        learned_count: learned_count,
+    }
+}
+
+/// Soundness verifier: proves every root and transitive dependency constraint holds.
+pub fn verify_solution(root: str, root_ver: SemVer, sol: [ResolvedPkg]) -> bool needs { RegistryCap } {
+    let map: Map<str, SemVer> = Map.new()
+    for i in 0u64..sol.len() {
+        map.insert(sol[i].name.clone(), sol[i].version.clone())
+    }
+    let rv_opt = map.lookup(root)
+    if rv_opt is .Some(rv) {
+        if cmp_semver(rv, root_ver) != 0i32 {
+            return false
+        }
+    } else {
+        return false
+    }
+    for i in 0u64..sol.len() {
+        let deps = RegistryCap.deps(sol[i].name, sol[i].version)
+        for j in 0u64..deps.len() {
+            if deps.get_view(j) is .Some(req) {
+                if map.lookup(req.name) is .Some(dv) {
+                    if !vs_contains(req.constraint, dv) {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn parse_solve_input(input: [u8]) -> Result<(str, SemVer, Vec<RegistryEntry>), str> {
+    if input.len() == 0u64 {
+        return .Err("empty input")
+    }
+    let c = std.json.Cursor.new(input)
+    let root = ""
+    let root_ver_str = "1.0.0"
+    let entries: Vec<RegistryEntry> = []
+    let ok = try {
+        if c.kind()? != .Object {
+            return .Err("root JSON value must be an object")
+        }
+        let done = false
+        while !done {
+            let fo = c.next_field()?
+            if fo is .Some(f) {
+                let k = f.key_str()?
+                if k == "root" {
+                    root = f.value.as_str()?
+                } else if k == "rootVersion" || k == "root_version" {
+                    root_ver_str = f.value.as_str()?
+                } else if k == "packages" {
+                    let pobj = f.value
+                    if pobj.kind()? != .Object {
+                        return .Err("packages must be an object")
+                    }
+                    let pdone = false
+                    while !pdone {
+                        let pfo = pobj.next_field()?
+                        if pfo is .Some(pf) {
+                            let pname = pf.key_str()?
+                            let vobj = pf.value
+                            if vobj.kind()? != .Object {
+                                return .Err("package versions map must be an object")
+                            }
+                            let rels: Vec<ReleaseEntry> = []
+                            let vdone = false
+                            while !vdone {
+                                let vfo = vobj.next_field()?
+                                if vfo is .Some(vf) {
+                                    let vstr = vf.key_str()?
+                                    let sv = match parse_semver(vstr) {
+                                        .Ok(v) => v
+                                        .Err(e) => return .Err(e)
+                                    }
+                                    let dobj = vf.value
+                                    let reqs: Vec<PkgReq> = []
+                                    if dobj.kind()? == .Object {
+                                        let ddone = false
+                                        while !ddone {
+                                            let dfo = dobj.next_field()?
+                                            if dfo is .Some(df) {
+                                                let dname = df.key_str()?
+                                                let cstr = df.value.as_str()?
+                                                let cvs = match parse_constraint(cstr) {
+                                                    .Ok(v) => v
+                                                    .Err(e) => return .Err(e)
+                                                }
+                                                reqs.push(PkgReq { name: dname, constraint: cvs })
+                                            } else {
+                                                ddone = true
+                                            }
+                                        }
+                                    } else {
+                                        return .Err("dependencies map must be an object")
+                                    }
+                                    rels.push(ReleaseEntry { version: sv, deps: reqs })
+                                } else {
+                                    vdone = true
+                                }
+                            }
+                            entries.push(RegistryEntry { name: pname, releases: rels })
+                        } else {
+                            pdone = true
+                        }
+                    }
+                } else {
+                    let _sk = f.value
+_sk.skip_value()?
+                }
+            } else {
+                done = true
+            }
+        }
+        if !c.at_end() {
+            return .Err("trailing tokens after JSON object")
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok {
+        return .Err("malformed JSON registry payload")
+    }
+    if root.is_empty() {
+        return .Err("missing 'root' package name")
+    }
+    let rv = match parse_semver(root_ver_str) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok((root, rv, entries))
+}
+
+/// Parses JSON registry input, solves via `InMemoryRegistryCap`, verifies soundness, and writes JSON into `out`.
+pub fn solve_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
+    let parsed = parse_solve_input(input)
+    match parsed {
+        .Err(msg) => {
+            out.push_str("{\"ok\":false,\"error\":")
+            std.json.push_str(mut out, msg)
+            out.push_str("}")
+        }
+        .Ok((root, rv, entries)) => {
+            provide { InMemoryRegistryCap(entries) } {
+                let res = solve(root, rv)
+                let verified = if res.satisfiable {
+                    verify_solution(root, rv, res.solution.view_of())
+                } else {
+                    false
+                }
+                if res.satisfiable && !verified {
+                    out.push_str("{\"ok\":false,\"error\":\"internal solver soundness verification failed\"}")
+                    return
+                }
+                out.push_str("{\"ok\":true,\"satisfiable\":")
+                out.push_str(if res.satisfiable { "true" } else { "false" })
+                out.push_str(",\"verified\":")
+                out.push_str(if verified { "true" } else { "false" })
+                out.push_str(",\"steps\":")
+                out.push_u64(res.steps)
+                out.push_str(",\"learnedCount\":")
+                out.push_u64(res.learned_count)
+                out.push_str(",\"solution\":{")
+                for i in 0u64..res.solution.len() {
+                    if i > 0u64 {
+                        out.push_byte(44u8)
+                    }
+                    if res.solution.get_view(i)  is .Some(rp) {
+                        std.json.push_str(mut out, rp.name)
+                        out.push_str(":")
+                        std.json.push_str(mut out, format_semver(rp.version))
+                    }
+                }
+                out.push_str("},\"explanation\":")
+                std.json.push_str(mut out, res.explanation)
+                out.push_str("}")
+            }
+        }
+    }
+}
+
+/// Convenience string wrapper returning PubGrub resolution JSON.
+pub fn solve_json(input: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    solve_bytes_into(std.bytes.of_str(input).view_of(), mut b)
+    b.to_str() ?? "{\"ok\":false,\"error\":\"utf8\"}"
+}

@@ -1,0 +1,20 @@
+# Build outputs, stores, and binaries (never commit compiled WASM or local caches)
+*.wasm
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+*.o
+*.obj
+*.pdb
+.blood-db/
+_site/
+bench/*_blood*
+bench/dev_engines_cli*
+dist/
+node_modules/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

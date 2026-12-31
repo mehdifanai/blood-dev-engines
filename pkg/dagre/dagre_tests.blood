@@ -1,0 +1,130 @@
+namespace blood_dagre
+
+test "dagre_diamond_layout_invariants" {
+    let raw = """
+{"direction":"TB","nodes":[{"id":"a","label":"Start"},{"id":"b","label":"Left"},{"id":"c","label":"Right"},{"id":"d","label":"End"}],"edges":[{"from":"a","to":"b"},{"from":"a","to":"c"},{"from":"b","to":"d"},{"from":"c","to":"d"}]}
+"""
+    let parsed = parse_graph_json(std.bytes.of_str(raw).view_of())
+    let .Ok((opts, nodes, edges)) = parsed else {
+        assert(false)
+        return
+    }
+    let res = layout_graph(opts, nodes.view_of(), edges.view_of())
+    assert(res.ok)
+    assert(res.layer_count == 3u64)
+    assert(res.reversed_count == 0u64)
+    assert(res.dummy_count == 0u64)
+    assert(verify_layout_invariants(res))
+    assert(res.svg.contains("<svg"))
+    assert(res.svg.contains("Start"))
+}
+
+test "dagre_multirank_inserts_dummies" {
+    let raw = """
+{"nodes":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"}],"edges":[{"from":"a","to":"b"},{"from":"b","to":"c"},{"from":"c","to":"d"},{"from":"a","to":"d"}]}
+"""
+    let parsed = parse_graph_json(std.bytes.of_str(raw).view_of())
+    let .Ok((opts, nodes, edges)) = parsed else {
+        assert(false)
+        return
+    }
+    let res = layout_graph(opts, nodes.view_of(), edges.view_of())
+    assert(res.ok)
+    assert(res.layer_count == 4u64)
+    assert(res.dummy_count == 2u64)
+    assert(verify_layout_invariants(res))
+}
+
+test "dagre_cycle_breaking_and_self_loop" {
+    let raw = """
+{"nodes":[{"id":"a"},{"id":"b"},{"id":"c"}],"edges":[{"from":"a","to":"b"},{"from":"b","to":"c"},{"from":"c","to":"a"},{"from":"b","to":"b"}]}
+"""
+    let parsed = parse_graph_json(std.bytes.of_str(raw).view_of())
+    let .Ok((opts, nodes, edges)) = parsed else {
+        assert(false)
+        return
+    }
+    let res = layout_graph(opts, nodes.view_of(), edges.view_of())
+    assert(res.ok)
+    assert(res.reversed_count == 1u64)
+    assert(verify_layout_invariants(res))
+    assert(res.edges[3u64].points.len() == 4u64)
+}
+
+test "dagre_crossing_reduction_eliminates_swap" {
+    let nodes: Vec<NodeInput> = [
+        NodeInput { id: "a", label: "a", width: 80i64, height: 32i64 },
+        NodeInput { id: "b", label: "b", width: 80i64, height: 32i64 },
+        NodeInput { id: "c", label: "c", width: 80i64, height: 32i64 },
+        NodeInput { id: "d", label: "d", width: 80i64, height: 32i64 },
+    ]
+    let edges: Vec<EdgeInput> = [
+        EdgeInput { from: "a", to: "d", label: "" },
+        EdgeInput { from: "b", to: "c", label: "" },
+    ]
+    let res = layout_graph(default_options(), nodes.view_of(), edges.view_of())
+    assert(res.ok)
+    assert(res.crossings == 0u64)
+    assert(verify_layout_invariants(res))
+}
+
+test "dagre_lr_mode_and_svg_xml_escape" {
+    let raw = "{\"direction\":\"LR\",\"nodes\":[{\"id\":\"x\",\"label\":\"<A & B>\"},{\"id\":\"y\",\"label\":\"\\\"Out\\\"\"}],\"edges\":[{\"from\":\"x\",\"to\":\"y\",\"label\":\"a<b\"}]}"
+    let out = layout_json(raw)
+    assert(out.contains("\"ok\":true"))
+    assert(out.contains("\"direction\":\"LR\""))
+    assert(out.contains("&lt;A &amp; B&gt;"))
+}
+
+test "dagre_lr_self_loop_small_padding_and_edge_label_midpoint" {
+    let raw = "{\"direction\":\"LR\",\"padding\":8,\"nodes\":[{\"id\":\"a\",\"label\":\"A\"},{\"id\":\"b\",\"label\":\"B\"}],\"edges\":[{\"from\":\"a\",\"to\":\"b\",\"label\":\"mid\"},{\"from\":\"b\",\"to\":\"b\"}]}"
+    let parsed = parse_graph_json(std.bytes.of_str(raw).view_of())
+    let .Ok((opts, nodes, edges)) = parsed else {
+        assert(false)
+        return
+    }
+    let res = layout_graph(opts, nodes.view_of(), edges.view_of())
+    assert(res.ok)
+    assert(verify_layout_invariants(res))
+
+    let tb_raw = "{\"direction\":\"TB\",\"nodes\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"edges\":[{\"from\":\"a\",\"to\":\"b\",\"label\":\"mid\"}]}"
+    let .Ok((tb_opts, tb_nodes, tb_edges)) = parse_graph_json(std.bytes.of_str(tb_raw).view_of()) else {
+        assert(false)
+        return
+    }
+    let tb_res = layout_graph(tb_opts, tb_nodes.view_of(), tb_edges.view_of())
+    assert(tb_res.ok)
+    // Label y should be placed at vertical midpoint (112), well above target node y (136)
+    assert(tb_res.svg.contains("y=\"112\""))
+}
+
+test "dagre_rejects_malformed_and_dangling" {
+    assert(layout_json("").contains("\"ok\":false"))
+    assert(layout_json("{").contains("\"ok\":false"))
+    assert(layout_json("{\"nodes\":[{\"id\":\"a\"}],\"edges\":[{\"from\":\"a\",\"to\":\"missing\"}]}").contains("\"ok\":false"))
+    assert(layout_json("{\"nodes\":[],\"edges\":[]}").contains("\"ok\":true"))
+}
+
+test "verify_property_dagre_geometric_invariants" {
+    verify.property(.{ seed: 202611u64, trials: 100u64, name: "dagre_no_overlap_monotonic" }) { mut t =>
+        let count = 2u64 + t.pick(8u64)
+        let nodes: Vec<NodeInput> = []
+        for i in 0u64..count {
+            let id = "n$i"
+            let w = 60i64 + t.pick(80u64).to_i64()
+            let h = 28i64 + t.pick(36u64).to_i64()
+            nodes.push(NodeInput { id: id.clone(), label: id, width: w, height: h })
+        }
+        let edges: Vec<EdgeInput> = []
+        let ecnt = t.pick(count * 2u64)
+        for _k in 0u64..ecnt {
+            let u = t.pick(count)
+            let v = t.pick(count)
+            edges.push(EdgeInput { from: "n$u", to: "n$v", label: "" })
+        }
+        let dir: Direction = if t.pick(2u64) == 0u64 { .TB } else { .LR }
+        let opts = LayoutOptions { direction: dir, node_sep: 20i64, rank_sep: 40i64, padding: 24i64 }
+        let res = layout_graph(opts, nodes.view_of(), edges.view_of())
+        verify_layout_invariants(res)
+    }
+}

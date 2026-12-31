@@ -1,0 +1,190 @@
+namespace blood_gha
+
+priv fn has_rule(res: AuditResult, id: str) -> bool {
+    for i in 0u64..res.findings.len() {
+        if res.findings[i].rule_id == id {
+            return true
+        }
+    }
+    false
+}
+
+test "gha_detects_template_injection_and_prt_checkout" {
+    let wf = """
+name: Vulnerable
+on: pull_request_target
+permissions: write-all
+env:
+  ACTIONS_STEP_DEBUG: true
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          ref: $${{ github.event.pull_request.head.sha }}
+      - name: Cache
+        uses: actions/cache@v4
+      - name: Echo title
+        run: |
+          echo "$${{ github.event.issue.title }}"
+"""
+    let res = audit_workflow(wf, ".github/workflows/vuln.yml")
+    assert(res.ok)
+    assert(res.has_pull_request_target)
+    assert(has_rule(res, "GHA001"))
+    assert(has_rule(res, "GHA002"))
+    assert(has_rule(res, "GHA003"))
+    assert(has_rule(res, "GHA004"))
+    assert(has_rule(res, "GHA006"))
+    assert(has_rule(res, "GHA007"))
+    assert(res.risk_score >= 80u64)
+}
+
+test "gha_clean_pinned_workflow_has_zero_findings" {
+    let wf = """
+name: Clean
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Local action
+        uses: ./tools/check
+      - name: Safe env echo
+        env:
+          TITLE: $${{ github.event.issue.title }}
+        run: echo "$$TITLE"
+"""
+    let res = audit_workflow(wf, ".github/workflows/clean.yml")
+    assert(res.ok)
+    assert(res.findings.len() == 0u64)
+    assert(res.risk_score == 0u64)
+}
+
+test "gha_flags_missing_permissions_and_sarif_schema" {
+    let wf = """
+name: NoPerms
+on: [push]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"""
+    let sarif = audit_sarif_json(wf)
+    assert(sarif.contains("\"version\":\"2.1.0\""))
+    assert(sarif.contains("GHA005"))
+    assert(sarif.contains("\"level\":\"warning\""))
+}
+
+test "gha_json_wrapper_and_empty_rejected" {
+    assert(audit_sarif_json("").contains("\"ok\":false"))
+    let wrapped = "{\"file\":\"ci.yml\",\"workflow\":\"name: t\\non: push\\npermissions:\\n  contents: read\\njobs:\\n  a:\\n    steps:\\n      - uses: foo/bar@main\\n\"}"
+    let out = audit_sarif_json(wrapped)
+    assert(out.contains("\"ok\":true"))
+    assert(out.contains("ci.yml"))
+    assert(out.contains("GHA003"))
+}
+
+test "gha_reordered_on_flow_maps_multiline_expr_and_env_isolation" {
+    // 1. jobs: appearing before on: pull_request_target
+    let wf_order = """
+name: Reordered
+permissions:
+  contents: read
+jobs:
+  t:
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: $${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+on: pull_request_target
+"""
+    let r_order = audit_workflow(wf_order, "reordered.yml")
+    assert(r_order.has_pull_request_target)
+    assert(has_rule(r_order, "GHA002"))
+
+    // 2. Multi-line ${{ }} + flow permissions: { contents: write }
+    let wf_multi = """
+name: Multi
+on: push
+permissions: { contents: write }
+jobs:
+  t:
+    steps:
+      - run: |
+          echo "$${{
+            github.event.issue.title
+          }}"
+"""
+    let r_multi = audit_workflow(wf_multi, "multi.yml")
+    assert(has_rule(r_multi, "GHA001"))
+    assert(has_rule(r_multi, "GHA005"))
+
+    // 3. Flow map on: { pull_request_target: { types: [opened] } }
+    let wf_flow = """
+name: FlowOn
+on: { pull_request_target: { types: [opened] } }
+permissions:
+  contents: read
+jobs:
+  t:
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: $${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+"""
+    let r_flow = audit_workflow(wf_flow, "flow.yml")
+    assert(r_flow.has_pull_request_target)
+    assert(has_rule(r_flow, "GHA002"))
+
+    // 4. env: keys named USES/run must NOT trigger GHA001/GHA003
+    let wf_env = """
+name: EnvTrick
+on: push
+permissions:
+  contents: read
+jobs:
+  t:
+    steps:
+      - name: Safe
+        env:
+          USES: fake
+          run: echo $${{ github.event.issue.title }}
+        run: echo ok
+"""
+    let r_env = audit_workflow(wf_env, "env.yml")
+    assert(r_env.findings.len() == 0u64)
+}
+
+test "verify_property_gha_untrusted_context_soundness" {
+    verify.property(.{ seed: 202622u64, trials: 60u64, name: "gha_untrusted_run_always_flagged" }) { mut t =>
+        let ctxs: Vec<str> = [
+            "github.event.issue.title",
+            "github.event.issue.body",
+            "github.event.pull_request.title",
+            "github.event.comment.body",
+            "github.head_ref",
+        ]
+        let pick_i = t.pick(ctxs.len())
+        let ctx = ctxs[pick_i]
+        let pad = if t.pick(2u64) == 0u64 { "   " } else { "" }
+        let open_expr = r"${{"
+        let close_expr = "}}"
+        let wf = "name: p\non: issues\npermissions:\n  contents: read\njobs:\n  j:\n    steps:\n      - name: s\n        run: echo \"$open_expr$pad$ctx$pad$close_expr\"\n"
+        let res = audit_workflow(wf, "p.yml")
+        has_rule(res, "GHA001")
+    }
+}

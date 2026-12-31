@@ -1,0 +1,140 @@
+namespace blood_pubgrub
+
+test "pubgrub_diamond_backjumps_to_compatible_version" {
+    let raw = """
+{
+  "root": "app",
+  "rootVersion": "1.0.0",
+  "packages": {
+    "app": {
+      "1.0.0": { "foo": "^1.0.0", "bar": "^1.0.0" }
+    },
+    "foo": {
+      "1.0.0": { "baz": "^1.0.0" },
+      "1.2.0": { "baz": "^2.0.0" }
+    },
+    "bar": {
+      "1.0.0": { "baz": "^1.0.0" }
+    },
+    "baz": {
+      "1.0.0": {},
+      "1.1.0": {},
+      "2.0.0": {}
+    }
+  }
+}
+"""
+    let out = solve_json(raw)
+    assert(out.contains("\"ok\":true"))
+    assert(out.contains("\"satisfiable\":true"))
+    assert(out.contains("\"verified\":true"))
+    assert(out.contains("\"foo\":\"1.0.0\""))
+    assert(out.contains("\"baz\":\"1.1.0\""))
+}
+
+test "pubgrub_unsat_emits_derivation_explanation" {
+    let raw = """
+{
+  "root": "app",
+  "rootVersion": "1.0.0",
+  "packages": {
+    "app": {
+      "1.0.0": { "a": "^1.0.0", "b": "^1.0.0" }
+    },
+    "a": {
+      "1.0.0": { "c": "^1.0.0" }
+    },
+    "b": {
+      "1.0.0": { "c": "^2.0.0" }
+    },
+    "c": {
+      "1.0.0": {},
+      "2.0.0": {}
+    }
+  }
+}
+"""
+    let out = solve_json(raw)
+    assert(out.contains("\"ok\":true"))
+    assert(out.contains("\"satisfiable\":false"))
+    assert(out.contains("Because") || out.contains("depends on"))
+    assert(out.contains("version solving failed"))
+}
+
+test "pubgrub_interval_algebra_and_caret_tilde" {
+    let .Ok(c0) = parse_constraint("^0.2.3") else {
+        assert(false)
+        return
+    }
+    let .Ok(v025) = parse_semver("0.2.5") else { assert(false); return }
+    let .Ok(v030) = parse_semver("0.3.0") else { assert(false); return }
+    assert(vs_contains(c0, v025))
+    assert(!vs_contains(c0, v030))
+
+    let .Ok(t1) = parse_constraint("~1.2.3") else { assert(false); return }
+    let .Ok(v129) = parse_semver("1.2.9") else { assert(false); return }
+    let .Ok(v130) = parse_semver("1.3.0") else { assert(false); return }
+    assert(vs_contains(t1, v129))
+    assert(!vs_contains(t1, v130))
+
+    let .Ok(or_vs) = parse_constraint("1.x || >=3.0.0 <3.2.0") else { assert(false); return }
+    let .Ok(v150) = parse_semver("1.5.0") else { assert(false); return }
+    let .Ok(v200) = parse_semver("2.0.0") else { assert(false); return }
+    let .Ok(v310) = parse_semver("3.1.0") else { assert(false); return }
+    assert(vs_contains(or_vs, v150))
+    assert(!vs_contains(or_vs, v200))
+    assert(vs_contains(or_vs, v310))
+}
+
+test "pubgrub_rejects_malformed_json" {
+    assert(solve_json("").contains("\"ok\":false"))
+    assert(solve_json("{}").contains("\"ok\":false"))
+    assert(solve_json("{\"root\":\"a\"").contains("\"ok\":false"))
+}
+
+test "pubgrub_wildcard_chain_partial_overlap_and_numeric_prerelease" {
+    // 1. Wildcard `*` chain with deep backjump (must resolve all 1.0.0 and verify!)
+    let chain = """
+{"root":"app","rootVersion":"1.0.0","packages":{"app":{"1.0.0":{"p1":"*","p2":"*","p3":"*"}},"p1":{"2.0.0":{"p2":"=2.0.0"},"1.0.0":{"p2":"=1.0.0"}},"p2":{"2.0.0":{"p3":"=2.0.0"},"1.0.0":{"p3":"=1.0.0"}},"p3":{"2.0.0":{"p4":"=2.0.0"},"1.0.0":{"p4":"=1.0.0"}},"p4":{"2.0.0":{"p1":"=1.0.0"},"1.0.0":{}}}}
+"""
+    let r_chain = solve_json(chain)
+    assert(r_chain.contains("\"ok\":true"))
+    assert(r_chain.contains("\"satisfiable\":true"))
+    assert(r_chain.contains("\"verified\":true"))
+    assert(r_chain.contains("\"p1\":\"1.0.0\""))
+    assert(r_chain.contains("\"p4\":\"1.0.0\""))
+
+    // 2. Partial-overlap resolution (must backtrack r from 1.0.0 to 0.9.0 and pick c=2.2.0)
+    let overlap = """
+{"root":"app","rootVersion":"1.0.0","packages":{"app":{"1.0.0":{"r":"*","y":"=2.0.0","d":"=2.0.0"}},"r":{"1.0.0":{"c":"<2.0.0"},"0.9.0":{}},"y":{"2.0.0":{"c":">=1.5.0 <2.5.0"}},"d":{"2.0.0":{"c":"<1.0.0 || >=2.0.0"}},"c":{"2.2.0":{},"1.8.0":{}}}}
+"""
+    let r_ov = solve_json(overlap)
+    assert(r_ov.contains("\"ok\":true"))
+    assert(r_ov.contains("\"satisfiable\":true"))
+    assert(r_ov.contains("\"verified\":true"))
+    assert(r_ov.contains("\"r\":\"0.9.0\""))
+    assert(r_ov.contains("\"c\":\"2.2.0\""))
+
+    // 3. SemVer 2.0.0 numeric prerelease ordering: alpha.10 > alpha.2
+    let pre = """
+{"root":"app","rootVersion":"1.0.0","packages":{"app":{"1.0.0":{"a":">=1.0.0-alpha.1 <1.0.0"}},"a":{"1.0.0-alpha.2":{},"1.0.0-alpha.10":{}}}}
+"""
+    let r_pre = solve_json(pre)
+    assert(r_pre.contains("\"a\":\"1.0.0-alpha.10\""))
+    assert(r_pre.contains("\"verified\":true"))
+}
+
+test "verify_property_pubgrub_soundness_or_unsat" {
+    verify.property(.{ seed: 202644u64, trials: 50u64, name: "pubgrub_solution_always_verified" }) { mut t =>
+        let pick_mode = t.pick(3u64)
+        let foo12_baz = if pick_mode == 0u64 { "^1.0.0" } else if pick_mode == 1u64 { "^2.0.0" } else { "^3.0.0" }
+        let bar_baz = if t.pick(2u64) == 0u64 { "^1.0.0" } else { "^2.0.0" }
+        let raw = "{\"root\":\"app\",\"rootVersion\":\"1.0.0\",\"packages\":{\"app\":{\"1.0.0\":{\"foo\":\"^1.0.0\",\"bar\":\"^1.0.0\"}},\"foo\":{\"1.0.0\":{\"baz\":\"^1.0.0\"},\"1.2.0\":{\"baz\":\"$foo12_baz\"}},\"bar\":{\"1.0.0\":{\"baz\":\"$bar_baz\"}},\"baz\":{\"1.0.0\":{},\"1.1.0\":{},\"2.0.0\":{}}}}"
+        let out = solve_json(raw)
+        if out.contains("\"satisfiable\":true") {
+            out.contains("\"verified\":true")
+        } else {
+            out.contains("\"satisfiable\":false") && out.contains("explanation")
+        }
+    }
+}

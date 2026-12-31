@@ -1,0 +1,1022 @@
+namespace blood_gha
+
+pub const VERSION: str = "0.1.0"
+
+/// Finding severity mapped directly to SARIF 2.1.0 levels.
+@derive(Copy, Show, Eq)
+pub enum Severity {
+    Error,
+    Warning,
+    Note,
+}
+
+/// Single workflow security finding.
+@derive(Show)
+pub struct Finding {
+    pub rule_id: str,
+    pub severity: Severity,
+    pub message: str,
+    pub file: str,
+    pub line: u64,
+    pub job: str,
+    pub step: str,
+}
+
+/// Summary and full list of findings for an audited GitHub Actions workflow.
+@derive(Show)
+pub struct AuditResult {
+    pub ok: bool,
+    pub error: str,
+    pub file: str,
+    pub triggers: Vec<str>,
+    pub jobs: Vec<str>,
+    pub has_pull_request_target: bool,
+    pub has_workflow_permissions: bool,
+    pub risk_score: u64,
+    pub findings: Vec<Finding>,
+}
+
+priv fn sev_str(s: Severity) -> str {
+    match s {
+        .Error => "error"
+        .Warning => "warning"
+        .Note => "note"
+    }
+}
+
+priv fn sev_weight(s: Severity) -> u64 {
+    match s {
+        .Error => 25u64
+        .Warning => 10u64
+        .Note => 3u64
+    }
+}
+
+priv fn leading_spaces(line: str) -> u64 {
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if b == 32u8 {
+            i += 1u64
+        } else if b == 9u8 {
+            i += 2u64
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    let n = t.len()
+    if n >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(n - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return t[1u64..(n - 1u64)].clone()
+        }
+    }
+    t
+}
+
+priv fn strip_yaml_comment(s: str) -> str {
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 39u8 && !in_dq {
+            in_sq = !in_sq
+        } else if b == 34u8 && !in_sq {
+            in_dq = !in_dq
+        } else if b == 35u8 && !in_sq && !in_dq {
+            if i == 0u64 || s.byte(i - 1u64) == 32u8 || s.byte(i - 1u64) == 9u8 {
+                return s[0u64..i].trim()
+            }
+        }
+        i += 1u64
+    }
+    s.trim()
+}
+
+priv fn is_hex40(s: str) -> bool {
+    if s.len() != 40u64 {
+        return false
+    }
+    for i in 0u64..40u64 {
+        let b = s.byte(i)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_low = b >= 97u8 && b <= 102u8
+        let is_up = b >= 65u8 && b <= 70u8
+        if !(is_digit || is_low || is_up) {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks if a YAML key/value line matches `key: rest` and returns `Option<rest>`.
+priv fn split_kv(trimmed: str) -> Option<(str, str)> {
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0u64
+    let n = trimmed.len()
+    while i < n {
+        let b = trimmed.byte(i)
+        if b == 39u8 && !in_dq {
+            in_sq = !in_sq
+        } else if b == 34u8 && !in_sq {
+            in_dq = !in_dq
+        } else if b == 58u8 && !in_sq && !in_dq {
+            if i + 1u64 == n || trimmed.byte(i + 1u64) == 32u8 || trimmed.byte(i + 1u64) == 9u8 {
+                let k = strip_quotes(trimmed[0u64..i].trim())
+                let v = if i + 1u64 < n { trimmed[(i + 1u64)..n].trim() } else { "" }
+                return .Some((k, v))
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn is_untrusted_context(expr_lower: str) -> Option<str> {
+    let patterns: Vec<str> = [
+        "github.event.issue.title",
+        "github.event.issue.body",
+        "github.event.pull_request.title",
+        "github.event.pull_request.body",
+        "github.event.pull_request.head.ref",
+        "github.event.pull_request.head.label",
+        "github.event.comment.body",
+        "github.event.review.body",
+        "github.event.review_comment.body",
+        "github.event.discussion.title",
+        "github.event.discussion.body",
+        "github.event.head_commit.message",
+        "github.event.head_commit.author.name",
+        "github.event.head_commit.author.email",
+        "github.event.commits",
+        "github.event.pages",
+        "github.event.workflow_run.head_branch",
+        "github.event.workflow_run.display_title",
+        "github.event.inputs.",
+        "github.head_ref",
+    ]
+    for i in 0u64..patterns.len() {
+        if patterns.get_view(i)  is .Some(pat) {
+            if expr_lower.contains(pat.to_owned()) {
+                return .Some(pat.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_pr_head_ref(s_lower: str) -> bool {
+    s_lower.contains("github.event.pull_request.head.sha") ||
+        s_lower.contains("github.event.pull_request.head.ref") ||
+        s_lower.contains("github.head_ref") ||
+        s_lower.contains("refs/pull/")
+}
+
+/// Scans a shell command line for `${{ ... }}` expressions containing untrusted contexts.
+priv fn scan_run_expressions(
+    line_text: str,
+    line_no: u64,
+    file: str,
+    job: str,
+    step: str,
+    mut findings: Vec<Finding>,
+) {
+    let pos: u64 = 0u64
+    let n = line_text.len()
+    while pos + 3u64 < n {
+        let found_start = line_text.find_from(r"${{", pos) catch {
+            NotFound { .. } => return
+        }
+        let found_end = line_text.find_from("}}", found_start + 3u64) catch {
+            NotFound { .. } => return
+        }
+        let inner = std.text.ascii_lower_str(line_text[(found_start + 3u64)..found_end].trim())
+        if is_untrusted_context(inner) is .Some(ctx) {
+            findings.push(Finding {
+                rule_id: "GHA001",
+                severity: .Error,
+                message: "Untrusted context '$ctx' interpolated directly inside run: shell command; bind via step env: and quote \"$$VAR\" instead",
+                file: file.clone(),
+                line: line_no,
+                job: job.clone(),
+                step: step.clone(),
+            })
+        }
+        pos = found_end + 2u64
+    }
+}
+
+priv fn flush_step(
+    file: str,
+    job: str,
+    step_name: str,
+    step_uses: str,
+    step_uses_line: u64,
+    step_ref: str,
+    step_persist: str,
+    has_prt: bool,
+    mut findings: Vec<Finding>,
+) {
+    if step_uses.is_empty() {
+        return
+    }
+    let clean_uses = strip_quotes(strip_yaml_comment(step_uses))
+    let uses_lower = std.text.ascii_lower_str(clean_uses)
+
+    // GHA003: Unpinned third-party action ref
+    if !clean_uses.starts_with("./") && !uses_lower.starts_with("docker://") {
+        let at_res = clean_uses.find("@") catch {
+            NotFound { .. } => 0u64
+        }
+        let has_at = clean_uses.contains("@")
+        if !has_at {
+            findings.push(Finding {
+                rule_id: "GHA003",
+                severity: .Warning,
+                message: "Action '$clean_uses' is missing a pinned 40-character commit SHA",
+                file: file.clone(),
+                line: step_uses_line,
+                job: job.clone(),
+                step: step_name.clone(),
+            })
+        } else {
+            let ref_part = clean_uses[(at_res + 1u64)..clean_uses.len()].trim()
+            if !ref_part.contains(r"${{") && !is_hex40(ref_part) {
+                findings.push(Finding {
+                    rule_id: "GHA003",
+                    severity: .Warning,
+                    message: "Action '$clean_uses' is pinned to mutable ref '$ref_part' instead of a full 40-character commit SHA",
+                    file: file.clone(),
+                    line: step_uses_line,
+                    job: job.clone(),
+                    step: step_name.clone(),
+                })
+            }
+        }
+    }
+
+    // GHA002: pull_request_target + actions/checkout of PR head
+    if uses_lower.starts_with("actions/checkout") {
+        let ref_lower = std.text.ascii_lower_str(strip_quotes(strip_yaml_comment(step_ref)))
+        if has_prt && is_pr_head_ref(ref_lower) {
+            findings.push(Finding {
+                rule_id: "GHA002",
+                severity: .Error,
+                message: "pull_request_target checks out untrusted PR head ref '$step_ref', risking privileged code execution and token exfiltration",
+                file: file.clone(),
+                line: step_uses_line,
+                job: job.clone(),
+                step: step_name.clone(),
+            })
+        }
+        // GHA007: actions/checkout missing persist-credentials: false
+        let p_lower = std.text.ascii_lower_str(strip_quotes(strip_yaml_comment(step_persist)))
+        if p_lower != "false" {
+            findings.push(Finding {
+                rule_id: "GHA007",
+                severity: .Note,
+                message: "actions/checkout does not set 'persist-credentials: false'; residual GITHUB_TOKEN stays in .git/config",
+                file: file.clone(),
+                line: step_uses_line,
+                job: job.clone(),
+                step: step_name.clone(),
+            })
+        }
+    }
+
+    // GHA006: cache poisoning in pull_request_target
+    if has_prt && uses_lower.starts_with("actions/cache") {
+        findings.push(Finding {
+            rule_id: "GHA006",
+            severity: .Warning,
+            message: "actions/cache used under pull_request_target increases cache-poisoning exposure",
+            file: file.clone(),
+            line: step_uses_line,
+            job: job.clone(),
+            step: step_name.clone(),
+        })
+    }
+}
+
+priv fn add_trigger(mut triggers: Vec<str>, name: str) -> bool {
+    let t = strip_quotes(strip_yaml_comment(name)).trim()
+    if t.is_empty() {
+        return false
+    }
+    if !triggers.contains(t) {
+        triggers.push(t.clone())
+    }
+    std.text.ascii_lower_str(t) == "pull_request_target"
+}
+
+/// Parses flow-style YAML trigger lists `[push, pull_request_target]` or maps `{ pull_request_target: {} }`.
+priv fn parse_inline_triggers(val: str, mut triggers: Vec<str>) -> bool {
+    let vclean = strip_quotes(val).trim()
+    if vclean.is_empty() {
+        return false
+    }
+    let found_prt = false
+    if vclean.starts_with("[") && vclean.ends_with("]") {
+        let inner = vclean[1u64..(vclean.len() - 1u64)].clone()
+        let parts = inner.split(",")
+        for pi in 0u64..parts.len() {
+            if add_trigger(mut triggers, parts[pi]) {
+                found_prt = true
+            }
+        }
+        return found_prt
+    }
+    if vclean.starts_with("{") && vclean.ends_with("}") {
+        let inner = vclean[1u64..(vclean.len() - 1u64)].clone()
+        let depth: i64 = 0i64
+        let seg_start: u64 = 0u64
+        let n = inner.len()
+        let i: u64 = 0u64
+        while i <= n {
+            let at_sep = i == n
+            if !at_sep {
+                let b = inner.byte(i)
+                if b == 123u8 || b == 91u8 {
+                    depth += 1i64
+                } else if b == 125u8 || b == 93u8 {
+                    if depth > 0i64 {
+                        depth -= 1i64
+                    }
+                } else if b == 44u8 && depth == 0i64 {
+                    at_sep = true
+                }
+            }
+            if at_sep {
+                let seg = inner[seg_start..i].trim()
+                if !seg.is_empty() {
+                    if split_kv(seg) is .Some((tk, _tv)) {
+                        if add_trigger(mut triggers, tk) {
+                            found_prt = true
+                        }
+                    } else {
+                        if add_trigger(mut triggers, seg) {
+                            found_prt = true
+                        }
+                    }
+                }
+                seg_start = i + 1u64
+            }
+            i += 1u64
+        }
+        return found_prt
+    }
+    add_trigger(mut triggers, vclean)
+}
+
+/// Checks flow-style `permissions: { contents: write, ... }` for broad top-level `contents: write`.
+priv fn check_flow_permissions(val: str, file: str, line_no: u64, mut findings: Vec<Finding>) {
+    let t = val.trim()
+    if !(t.starts_with("{") && t.ends_with("}")) {
+        return
+    }
+    let inner = t[1u64..(t.len() - 1u64)].clone()
+    let parts = inner.split(",")
+    for i in 0u64..parts.len() {
+        if split_kv(parts[i].trim()) is .Some((pk, pv)) {
+            let pkl = std.text.ascii_lower_str(pk)
+            let pvl = std.text.ascii_lower_str(strip_quotes(pv))
+            if pkl == "contents" && pvl == "write" {
+                findings.push(Finding {
+                    rule_id: "GHA005",
+                    severity: .Warning,
+                    message: "Top-level 'contents: write' grants write permission to every job; scope minimally per job",
+                    file: file.clone(),
+                    line: line_no,
+                    job: "",
+                    step: "",
+                })
+            }
+        }
+    }
+}
+
+/// Pre-scans top-level `on:` triggers so `jobs:` appearing before `on:` still sees `pull_request_target`.
+priv fn prescan_triggers(lines: [str], mut triggers: Vec<str>) -> bool {
+    let in_on = false
+    let on_indent: u64 = 0u64
+    let first_child_indent: u64 = 999u64
+    let has_prt = false
+    for idx in 0u64..lines.len() {
+        let raw_line = lines[idx]
+        let no_cr = if raw_line.ends_with("\r") { raw_line[0u64..(raw_line.len() - 1u64)] } else { raw_line }
+        let trimmed = no_cr.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let indent = leading_spaces(no_cr)
+        let no_comment = strip_yaml_comment(trimmed)
+        if indent == 0u64 && !trimmed.starts_with("-") {
+            in_on = false
+            first_child_indent = 999u64
+            if split_kv(no_comment) is .Some((k, v)) {
+                let kl = std.text.ascii_lower_str(k)
+                if kl == "on" || kl == "true" {
+                    in_on = true
+                    on_indent = indent
+                    if !v.trim().is_empty() {
+                        if parse_inline_triggers(v, mut triggers) {
+                            has_prt = true
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if in_on && indent > on_indent {
+            if first_child_indent == 999u64 {
+                first_child_indent = indent
+            }
+            if indent == first_child_indent {
+                if no_comment.starts_with("-") {
+                    let tname = no_comment[1u64..no_comment.len()].trim()
+                    if add_trigger(mut triggers, tname) {
+                        has_prt = true
+                    }
+                } else if split_kv(no_comment) is .Some((tk, _tv)) {
+                    if add_trigger(mut triggers, tk) {
+                        has_prt = true
+                    }
+                } else if !no_comment.is_empty() {
+                    if add_trigger(mut triggers, no_comment) {
+                        has_prt = true
+                    }
+                }
+            }
+        }
+    }
+    has_prt
+}
+
+/// Audits a GitHub Actions workflow YAML string and returns structured findings.
+pub fn audit_workflow(yaml_text: str, file_name: str) -> AuditResult {
+    let file = if file_name.is_empty() { "workflow.yml" } else { file_name.clone() }
+    if yaml_text.trim().is_empty() {
+        return AuditResult {
+            ok: false,
+            error: "empty workflow input",
+            file: file,
+            triggers: [],
+            jobs: [],
+            has_pull_request_target: false,
+            has_workflow_permissions: false,
+            risk_score: 0u64,
+            findings: [],
+        }
+    }
+
+    let lines = yaml_text.lines()
+    let triggers: Vec<str> = []
+    let has_prt = prescan_triggers(lines.view_of(), mut triggers)
+    let jobs: Vec<str> = []
+    let findings: Vec<Finding> = []
+    let has_wf_perms = false
+
+    let section = ""
+    let on_indent: u64 = 0u64
+    let jobs_indent: u64 = 0u64
+    let cur_job = ""
+    let cur_job_indent: u64 = 999u64
+    let in_steps = false
+    let steps_indent: u64 = 999u64
+    let step_item_indent: u64 = 999u64
+    let in_with = false
+    let with_indent: u64 = 999u64
+    let in_with_scalar = false
+    let with_scalar_indent: u64 = 999u64
+    let in_step_env = false
+    let step_env_indent: u64 = 999u64
+    let in_run_block = false
+    let run_block_indent: u64 = 999u64
+    let run_block_start_line: u64 = 0u64
+    let run_block_buf = std.bytes.Bytes.with_capacity(128u64)
+    let in_perms_block = false
+    let perms_indent: u64 = 999u64
+
+    let step_name = ""
+    let step_uses = ""
+    let step_uses_line: u64 = 0u64
+    let step_ref = ""
+    let step_persist = ""
+    let has_active_step = false
+
+    for idx in 0u64..lines.len() {
+        let line_no = idx + 1u64
+        let raw_line = lines[idx]
+        let no_cr = if raw_line.ends_with("\r") { raw_line[0u64..(raw_line.len() - 1u64)] } else { raw_line }
+        let trimmed = no_cr.trim()
+        if trimmed.is_empty() {
+            if in_run_block {
+                run_block_buf.push_byte(10u8)
+            }
+            continue
+        }
+        let indent = leading_spaces(no_cr)
+
+        // Multi-line run: block handling (accumulates full block so multi-line `${{ ... }}` is caught!)
+        if in_run_block {
+            if indent > run_block_indent {
+                run_block_buf.push_str(no_cr)
+                run_block_buf.push_byte(10u8)
+                continue
+            } else {
+                let block_txt = run_block_buf.to_str() ?? ""
+                scan_run_expressions(block_txt, run_block_start_line, file, cur_job, step_name, mut findings)
+                run_block_buf = std.bytes.Bytes.with_capacity(128u64)
+                in_run_block = false
+            }
+        }
+
+        if in_with_scalar {
+            if indent > with_scalar_indent {
+                continue
+            } else {
+                in_with_scalar = false
+            }
+        }
+
+        if trimmed.starts_with("#") {
+            continue
+        }
+
+        let no_comment = strip_yaml_comment(trimmed)
+        let lower_line = std.text.ascii_lower_str(no_comment)
+
+        // Track block permissions entries
+        if in_perms_block {
+            if indent > perms_indent {
+                if split_kv(no_comment) is .Some((pk, pv)) {
+                    let pkl = std.text.ascii_lower_str(pk)
+                    let pvl = std.text.ascii_lower_str(strip_quotes(pv))
+                    if pkl == "contents" && pvl == "write" && section == "jobs" && cur_job.is_empty() {
+                        findings.push(Finding {
+                            rule_id: "GHA005",
+                            severity: .Warning,
+                            message: "Top-level 'contents: write' grants write permission to every job; scope minimally per job",
+                            file: file.clone(),
+                            line: line_no,
+                            job: cur_job.clone(),
+                            step: "",
+                        })
+                    } else if pkl == "contents" && pvl == "write" && section == "permissions" {
+                        findings.push(Finding {
+                            rule_id: "GHA005",
+                            severity: .Warning,
+                            message: "Top-level 'contents: write' grants write permission to every job; scope minimally per job",
+                            file: file.clone(),
+                            line: line_no,
+                            job: "",
+                            step: "",
+                        })
+                    }
+                }
+                continue
+            } else {
+                in_perms_block = false
+            }
+        }
+
+        // Top-level keys (indent == 0)
+        if indent == 0u64 && !trimmed.starts_with("-") {
+            if has_active_step {
+                flush_step(file, cur_job, step_name, step_uses, step_uses_line, step_ref, step_persist, has_prt, mut findings)
+                has_active_step = false
+                step_name = ""
+                step_uses = ""
+                step_ref = ""
+                step_persist = ""
+            }
+            in_steps = false
+            in_with = false
+            in_step_env = false
+            cur_job = ""
+            if split_kv(no_comment) is .Some((k, v)) {
+                let kl = std.text.ascii_lower_str(k)
+                if kl == "on" || kl == "true" {
+                    section = "on"
+                    on_indent = indent
+                } else if kl == "permissions" {
+                    section = "permissions"
+                    has_wf_perms = true
+                    let vl = std.text.ascii_lower_str(strip_quotes(v))
+                    if vl == "write-all" {
+                        findings.push(Finding {
+                            rule_id: "GHA004",
+                            severity: .Error,
+                            message: "Top-level 'permissions: write-all' grants full write tokens to all jobs",
+                            file: file.clone(),
+                            line: line_no,
+                            job: "",
+                            step: "",
+                        })
+                    } else if vl.starts_with("{") {
+                        check_flow_permissions(v, file, line_no, mut findings)
+                    } else if vl.is_empty() {
+                        in_perms_block = true
+                        perms_indent = indent
+                    }
+                } else if kl == "env" {
+                    section = "env"
+                } else if kl == "jobs" {
+                    section = "jobs"
+                    jobs_indent = indent
+                } else {
+                    section = kl
+                }
+            }
+            continue
+        }
+
+        // Inside `on:` triggers block (already parsed by prescan_triggers)
+        if section == "on" && indent > on_indent {
+            continue
+        }
+
+        // Check ACTIONS_STEP_DEBUG anywhere in env blocks (or line-level)
+        if lower_line.contains("actions_step_debug") {
+            if split_kv(no_comment) is .Some((ek, ev)) {
+                if std.text.ascii_lower_str(ek) == "actions_step_debug" {
+                    let evl = std.text.ascii_lower_str(strip_quotes(ev))
+                    if evl == "true" || evl == "1" {
+                        findings.push(Finding {
+                            rule_id: "GHA006",
+                            severity: .Warning,
+                            message: "ACTIONS_STEP_DEBUG is enabled; verbose runner logs can expose sensitive values and tokens",
+                            file: file.clone(),
+                            line: line_no,
+                            job: cur_job.clone(),
+                            step: step_name.clone(),
+                        })
+                    }
+                }
+            }
+        }
+
+        // Inside `jobs:`
+        if section == "jobs" {
+            // Leave steps if indentation drops back to/above steps key
+            if in_steps && indent <= steps_indent && !trimmed.starts_with("-") {
+                if has_active_step {
+                    flush_step(file, cur_job, step_name, step_uses, step_uses_line, step_ref, step_persist, has_prt, mut findings)
+                    has_active_step = false
+                    step_name = ""
+                    step_uses = ""
+                    step_ref = ""
+                    step_persist = ""
+                }
+                in_steps = false
+                in_with = false
+                in_step_env = false
+            }
+
+            // Leave `with:` / step `env:` if indentation drops
+            if in_with && indent <= with_indent {
+                in_with = false
+            }
+            if in_step_env && indent <= step_env_indent {
+                in_step_env = false
+            }
+
+            // New job key directly under `jobs:`
+            if !in_steps && !trimmed.starts_with("-") && indent > jobs_indent && (cur_job.is_empty() || indent <= cur_job_indent) {
+                if split_kv(no_comment) is .Some((jk, _jv)) {
+                    cur_job = jk
+                    cur_job_indent = indent
+                    jobs.push(cur_job.clone())
+                    continue
+                }
+            }
+
+            if !cur_job.is_empty() && !in_steps && indent > cur_job_indent {
+                if split_kv(no_comment) is .Some((jk, jv)) {
+                    let jkl = std.text.ascii_lower_str(jk)
+                    if jkl == "permissions" {
+                        let jvl = std.text.ascii_lower_str(strip_quotes(jv))
+                        if jvl == "write-all" {
+                            findings.push(Finding {
+                                rule_id: "GHA004",
+                                severity: .Error,
+                                message: "Job '$cur_job' declares 'permissions: write-all'",
+                                file: file.clone(),
+                                line: line_no,
+                                job: cur_job.clone(),
+                                step: "",
+                            })
+                        } else if jvl.is_empty() {
+                            in_perms_block = true
+                            perms_indent = indent
+                        }
+                    } else if jkl == "steps" {
+                        in_steps = true
+                        steps_indent = indent
+                        step_item_indent = 999u64
+                    }
+                }
+                continue
+            }
+
+            if in_steps {
+                let is_step_start = trimmed.starts_with("-") && (indent <= step_item_indent || step_item_indent == 999u64)
+                if is_step_start {
+                    if has_active_step {
+                        flush_step(file, cur_job, step_name, step_uses, step_uses_line, step_ref, step_persist, has_prt, mut findings)
+                    }
+                    has_active_step = true
+                    step_item_indent = indent
+                    in_with = false
+                    in_step_env = false
+                    step_name = ""
+                    step_uses = ""
+                    step_uses_line = 0u64
+                    step_ref = ""
+                    step_persist = ""
+                    let rest = trimmed[1u64..trimmed.len()].trim()
+                    if split_kv(rest) is .Some((sk, sv)) {
+                        let skl = std.text.ascii_lower_str(sk)
+                        if skl == "name" {
+                            step_name = strip_quotes(strip_yaml_comment(sv))
+                        } else if skl == "uses" {
+                            step_uses = sv
+                            step_uses_line = line_no
+                        } else if skl == "run" {
+                            if sv.starts_with("|") || sv.starts_with(">") {
+                                in_run_block = true
+                                run_block_indent = indent
+                                run_block_start_line = line_no
+                                run_block_buf = std.bytes.Bytes.with_capacity(128u64)
+                            } else {
+                                scan_run_expressions(sv, line_no, file, cur_job, step_name, mut findings)
+                            }
+                        } else if skl == "with" {
+                            in_with = true
+                            with_indent = indent + 1u64
+                        } else if skl == "env" {
+                            in_step_env = true
+                            step_env_indent = indent + 1u64
+                        }
+                    }
+                } else if has_active_step {
+                    if in_step_env {
+                        continue
+                    } else if in_with {
+                        if split_kv(no_comment) is .Some((wk, wv)) {
+                            let wkl = std.text.ascii_lower_str(wk)
+                            if wv.starts_with("|") || wv.starts_with(">") {
+                                in_with_scalar = true
+                                with_scalar_indent = indent
+                            } else if wkl == "ref" {
+                                step_ref = wv
+                            } else if wkl == "persist-credentials" {
+                                step_persist = wv
+                            }
+                        }
+                    } else if split_kv(no_comment) is .Some((sk, sv)) {
+                        let skl = std.text.ascii_lower_str(sk)
+                        if skl == "name" {
+                            step_name = strip_quotes(strip_yaml_comment(sv))
+                        } else if skl == "uses" {
+                            step_uses = sv
+                            step_uses_line = line_no
+                        } else if skl == "run" {
+                            if sv.starts_with("|") || sv.starts_with(">") {
+                                in_run_block = true
+                                run_block_indent = indent
+                                run_block_start_line = line_no
+                                run_block_buf = std.bytes.Bytes.with_capacity(128u64)
+                            } else {
+                                scan_run_expressions(sv, line_no, file, cur_job, step_name, mut findings)
+                            }
+                        } else if skl == "with" {
+                            in_with = true
+                            with_indent = indent
+                        } else if skl == "env" {
+                            in_step_env = true
+                            step_env_indent = indent
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if in_run_block {
+        let block_txt = run_block_buf.to_str() ?? ""
+        scan_run_expressions(block_txt, run_block_start_line, file, cur_job, step_name, mut findings)
+    }
+
+    if has_active_step {
+        flush_step(file, cur_job, step_name, step_uses, step_uses_line, step_ref, step_persist, has_prt, mut findings)
+    }
+
+    // GHA005: Missing explicit top-level permissions
+    if !has_wf_perms && jobs.len() > 0u64 {
+        findings.push(Finding {
+            rule_id: "GHA005",
+            severity: .Warning,
+            message: "Workflow omits explicit top-level 'permissions:' block; add 'permissions: contents: read' for least privilege",
+            file: file.clone(),
+            line: 1u64,
+            job: "",
+            step: "",
+        })
+    }
+
+    let risk: u64 = 0u64
+    for i in 0u64..findings.len() {
+        risk += sev_weight(findings[i].severity)
+    }
+    if risk > 100u64 {
+        risk = 100u64
+    }
+
+    AuditResult {
+        ok: true,
+        error: "",
+        file: file,
+        triggers: triggers,
+        jobs: jobs,
+        has_pull_request_target: has_prt,
+        has_workflow_permissions: has_wf_perms,
+        risk_score: risk,
+        findings: findings,
+    }
+}
+
+priv fn parse_input(input: [u8]) -> Result<(str, str), str> {
+    if input.len() == 0u64 {
+        return .Err("empty input")
+    }
+    let raw = std.text.from_utf8_slice(input) catch {
+        std.Malformed { .. } => return .Err("input is not valid UTF-8")
+    }
+    let trimmed = raw.trim()
+    if trimmed.starts_with("{") {
+        let c = std.json.Cursor.new(input)
+        let wf = ""
+        let file = "workflow.yml"
+        let ok = try {
+            let done = false
+            while !done {
+                let fo = c.next_field()?
+                if fo is .Some(f) {
+                    let k = f.key_str()?
+                    if k == "workflow" || k == "yaml" || k == "content" {
+                        wf = f.value.as_str()?
+                    } else if k == "file" || k == "path" {
+                        file = f.value.as_str()?
+                    } else {
+                        let _sk = f.value
+_sk.skip_value()?
+                    }
+                } else {
+                    done = true
+                }
+            }
+            if !c.at_end() {
+                return .Err("trailing tokens after JSON object")
+            }
+            true
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if !ok {
+            return .Err("malformed JSON wrapper")
+        }
+        if wf.is_empty() {
+            return .Err("JSON object missing 'workflow' field")
+        }
+        return .Ok((wf, file))
+    }
+    .Ok((raw, "workflow.yml"))
+}
+
+priv fn write_rule_entry(mut out: std.bytes.Bytes, id: str, name: str, desc: str, level: str) {
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, id)
+    out.push_str(",\"name\":")
+    std.json.push_str(mut out, name)
+    out.push_str(",\"shortDescription\":{\"text\":")
+    std.json.push_str(mut out, desc)
+    out.push_str("},\"defaultConfiguration\":{\"level\":")
+    std.json.push_str(mut out, level)
+    out.push_str("}}")
+}
+
+/// Writes SARIF 2.1.0 JSON report (plus summary metadata) into `out`.
+pub fn audit_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
+    let parsed = parse_input(input)
+    let res = match parsed {
+        .Ok((yaml_text, fname)) => audit_workflow(yaml_text, fname)
+        .Err(msg) => AuditResult {
+            ok: false,
+            error: msg,
+            file: "workflow.yml",
+            triggers: [],
+            jobs: [],
+            has_pull_request_target: false,
+            has_workflow_permissions: false,
+            risk_score: 0u64,
+            findings: [],
+        }
+    }
+    if !res.ok {
+        out.push_str("{\"ok\":false,\"error\":")
+        std.json.push_str(mut out, res.error)
+        out.push_str("}")
+        return
+    }
+    let errs: u64 = 0u64
+    let warns: u64 = 0u64
+    let notes: u64 = 0u64
+    for i in 0u64..res.findings.len() {
+        match res.findings[i].severity {
+            .Error => errs += 1u64
+            .Warning => warns += 1u64
+            .Note => notes += 1u64
+        }
+    }
+
+    out.push_str("{\"ok\":true,\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"summary\":{\"total\":")
+    out.push_u64(res.findings.len())
+    out.push_str(",\"error\":")
+    out.push_u64(errs)
+    out.push_str(",\"warning\":")
+    out.push_u64(warns)
+    out.push_str(",\"note\":")
+    out.push_u64(notes)
+    out.push_str(",\"riskScore\":")
+    out.push_u64(res.risk_score)
+    out.push_str(",\"pullRequestTarget\":")
+    out.push_str(if res.has_pull_request_target { "true" } else { "false" })
+    out.push_str(",\"triggers\":[")
+    for i in 0u64..res.triggers.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, res.triggers[i])
+    }
+    out.push_str("],\"jobs\":[")
+    for i in 0u64..res.jobs.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, res.jobs[i])
+    }
+    out.push_str("]},\"runs\":[{\"tool\":{\"driver\":{\"name\":\"blood-gha\",\"version\":")
+    std.json.push_str(mut out, VERSION)
+    out.push_str(",\"rules\":[")
+    write_rule_entry(mut out, "GHA001", "TemplateInjection", "Untrusted expression interpolated directly inside run: shell command", "error")
+    out.push_byte(44u8)
+    write_rule_entry(mut out, "GHA002", "DangerousCheckout", "pull_request_target checks out untrusted PR head commit", "error")
+    out.push_byte(44u8)
+    write_rule_entry(mut out, "GHA003", "UnpinnedAction", "Third-party action not pinned to a 40-character commit SHA", "warning")
+    out.push_byte(44u8)
+    write_rule_entry(mut out, "GHA004", "ExcessivePermissions", "permissions: write-all grants broad token write scope", "error")
+    out.push_byte(44u8)
+    write_rule_entry(mut out, "GHA005", "BroadDefaultPermissions", "Missing explicit least-privilege permissions block or broad contents: write", "warning")
+    out.push_byte(44u8)
+    write_rule_entry(mut out, "GHA006", "DebugOrCacheHazard", "ACTIONS_STEP_DEBUG enabled or cache used under pull_request_target", "warning")
+    out.push_byte(44u8)
+    write_rule_entry(mut out, "GHA007", "PersistCredentials", "actions/checkout leaves GITHUB_TOKEN persisted in .git/config", "note")
+    out.push_str("]}},\"results\":[")
+    for i in 0u64..res.findings.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        if res.findings.get_view(i)  is .Some(fd) {
+            out.push_str("{\"ruleId\":")
+            std.json.push_str(mut out, fd.rule_id)
+            out.push_str(",\"level\":")
+            std.json.push_str(mut out, sev_str(fd.severity))
+            out.push_str(",\"message\":{\"text\":")
+            std.json.push_str(mut out, fd.message)
+            out.push_str("},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":")
+            std.json.push_str(mut out, fd.file)
+            out.push_str("},\"region\":{\"startLine\":")
+            out.push_u64(fd.line)
+            out.push_str("}}}]}")
+        }
+    }
+    out.push_str("]}]}")
+}
+
+/// Convenience string wrapper returning SARIF 2.1.0 JSON.
+pub fn audit_sarif_json(input: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    audit_bytes_into(std.bytes.of_str(input).view_of(), mut b)
+    b.to_str() ?? "{\"ok\":false,\"error\":\"utf8\"}"
+}

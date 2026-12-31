@@ -1,0 +1,95 @@
+namespace blood_doctor
+
+priv fn has_rule(res: DoctorResult, id: str) -> bool {
+    for i in 0u64..res.findings.len() {
+        if res.findings[i].rule_id == id {
+            return true
+        }
+    }
+    false
+}
+
+test "doctor_clean_hol_ready_workspace_scores_100" {
+    let ws = "Workspace {\n  members: [\"pkg/*\", \"examples\"]\n  toolchain: \"0.0.28\"\n}\n"
+    let pkgs: Vec<FileEntry> = [FileEntry { path: "pkg/core/package.blood", content: "Package {\n  name: \"core\"\n  caps: []\n  test_deps: [Dep { name: \"verify\", source: .Blood }]\n}\n" }]
+    let wfs: Vec<FileEntry> = [FileEntry { path: ".github/workflows/blood-scan.yml", content: "steps:\n  - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\n" }]
+    let srcs: Vec<FileEntry> = [FileEntry { path: "pkg/core/lib.blood", content: "namespace core\npub fn add(a: i32, b: i32) -> i32 { a + b }\n" }]
+    let fls: Vec<str> = ["LICENSE", "SECURITY.md", ".github/workflows/blood-scan.yml", "workspace.blood"]
+    let res = audit_workspace(ws, "0.0.28", pkgs.view_of(), wfs.view_of(), srcs.view_of(), fls.view_of())
+    assert(res.ok)
+    assert(res.hol_ready)
+    assert(res.score == 100u64)
+    assert(res.findings.len() == 0u64)
+}
+
+test "doctor_catches_all_policy_violations" {
+    let ws = "Workspace {\n  members: [\"pkg/*\"]\n  toolchain: \"0.0.25\"\n}\n"
+    let pkgs: Vec<FileEntry> = [FileEntry { path: "pkg/bad/package.blood", content: "Package {\n  name: \"bad\"\n  ffi: Ffi { symbols: [\"*\"] }\n  allow_ffi: true\n}\n" }]
+    let wfs: Vec<FileEntry> = [FileEntry { path: ".github/workflows/ci.yml", content: "steps:\n  - uses: actions/checkout@v4\n" }]
+    let srcs: Vec<FileEntry> = [FileEntry { path: "pkg/bad/lib.blood", content: "std.os.print(\"hi\")\nstd.os.exit(1)\n" }]
+    let fls: Vec<str> = ["docs/app.wasm", ".blood-db/data.bin"]
+    let res = audit_workspace(ws, "0.0.28", pkgs.view_of(), wfs.view_of(), srcs.view_of(), fls.view_of())
+    assert(res.ok)
+    assert(!res.hol_ready)
+    assert(has_rule(res, "DOC001"))
+    assert(has_rule(res, "DOC002"))
+    assert(has_rule(res, "DOC003"))
+    assert(has_rule(res, "DOC004"))
+    assert(has_rule(res, "DOC005"))
+    assert(has_rule(res, "DOC006"))
+    assert(has_rule(res, "DOC007"))
+    assert(has_rule(res, "DOC008"))
+    assert(res.score == 0u64)
+}
+
+test "doctor_json_and_raw_manifest_input" {
+    assert(audit_json("").contains("\"ok\":false"))
+    assert(audit_json("Package { name: \"x\" }").contains("DOC001"))
+    assert(audit_json("Workspace { members: [\".\"] toolchain: \"0.0.28\" }").contains("\"ok\":true"))
+}
+
+test "doctor_ignores_string_literals_in_source_check" {
+    let srcs: Vec<FileEntry> = [FileEntry { path: "pkg/a/lib.blood", content: "pub fn msg() -> str { \"avoid std.os.print(x)\" }\n" }]
+    let res = audit_workspace("", "0.0.28", [], [], srcs.view_of(), [])
+    assert(res.ok)
+    assert(!has_rule(res, "DOC002"))
+}
+
+test "doctor_handles_comments_backslashes_missing_at_multiline_and_run_blocks" {
+    // Commented-out caps: [] must still trigger DOC001
+    let pkgs: Vec<FileEntry> = [FileEntry { path: "pkg\\x\\package.blood", content: "Package {\n  name: \"x\"\n  // caps: []\n}\n" }]
+    // Windows backslash .blood-db path must trigger DOC006
+    let fls: Vec<str> = [".blood-db\\data.bin", "LICENSE", "SECURITY.md", ".github\\workflows\\blood-scan.yml"]
+    // Missing @ref must trigger DOC005; uses: inside run: | must NOT trigger DOC005
+    let wfs: Vec<FileEntry> = [
+        FileEntry { path: ".github/workflows/a.yml", content: "steps:\n  - uses: owner/action\n" },
+        FileEntry { path: ".github/workflows/b.yml", content: "steps:\n  - run: |\n      uses: fake/act@v1\n" },
+    ]
+    // Triple-quoted string containing std.os.Libc must NOT trigger DOC002
+    let srcs: Vec<FileEntry> = [FileEntry { path: "pkg/a/test.blood", content: "let s = \"\"\"\nstd.os.Libc.exit(0)\n\"\"\"\n" }]
+    let res = audit_workspace("", "0.0.28", pkgs.view_of(), wfs.view_of(), srcs.view_of(), fls.view_of())
+    assert(res.ok)
+    assert(has_rule(res, "DOC001"))
+    assert(has_rule(res, "DOC006"))
+    assert(has_rule(res, "DOC008"))
+    assert(!has_rule(res, "DOC002"))
+    assert(!has_rule(res, "DOC007"))
+    let doc005_count: u64 = 0u64
+    for i in 0u64..res.findings.len() {
+        if res.findings[i].rule_id == "DOC005" {
+            doc005_count += 1u64
+        }
+    }
+    assert(doc005_count == 1u64)
+}
+
+test "verify_property_doctor_committed_wasm_always_blocked" {
+    verify.property(.{ seed: 202666u64, trials: 40u64, name: "doctor_wasm_commit_detected" }) { mut t =>
+        let dirs: Vec<str> = ["docs", "dist", "build", "pkg/core"]
+        let d = dirs[t.pick(dirs.len())]
+        let f = "$d/artifact_${t.pick(99u64)}.wasm"
+        let fls: Vec<str> = [f, "LICENSE", "SECURITY.md", ".github/workflows/blood-scan.yml"]
+        let res = audit_workspace("Workspace { members: [\"examples\"] toolchain: \"0.0.28\" }", "0.0.28", [], [], [], fls.view_of())
+        has_rule(res, "DOC006") && !res.hol_ready
+    }
+}

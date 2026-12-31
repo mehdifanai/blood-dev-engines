@@ -1,0 +1,116 @@
+namespace blood_wasm_audit
+
+test "wasm_audit_minimal_zero_import_module_is_grade_a" {
+    // Minimal valid module: magic + v1 + Type(1: ()->()) + Func(1) + Export("nop"->0) + Code(1: 0 locals, end)
+    let mod_hex = "0061736d0100000001040160000003020100070701036e6f7000000a040102000b"
+    let out = audit_json("{\"hex\":\"$mod_hex\"}")
+    assert(out.contains("\"ok\":true"))
+    assert(out.contains("\"grade\":\"A\""))
+    assert(out.contains("\"zeroImports\":true"))
+    assert(out.contains("\"importCount\":0"))
+    assert(out.contains("\"name\":\"nop\""))
+}
+
+test "wasm_audit_detects_wasi_fs_and_unbounded_memory" {
+    // Module importing wasi_snapshot_preview1.path_open + declaring unbounded memory (flags=0x00, min=2)
+    // Import sec: 1 entry, mod="wasi_snapshot_preview1"(22), field="path_open"(9), desc=0x00(func), type=0
+    let bs = std.bytes.Bytes.with_capacity(64u64)
+    let hdr: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    bs.push_bytes(hdr.view_of())
+    // Type sec (1): 1 func type ()->()
+    let tsec: Vec<u8> = [0x01u8, 0x04u8, 0x01u8, 0x60u8, 0x00u8, 0x00u8]
+    bs.push_bytes(tsec.view_of())
+    // Import sec (2)
+    let imp_p = std.bytes.Bytes.with_capacity(48u64)
+    imp_p.push_byte(1u8)
+    imp_p.push_byte(22u8)
+    imp_p.push_str("wasi_snapshot_preview1")
+    imp_p.push_byte(9u8)
+    imp_p.push_str("path_open")
+    imp_p.push_byte(0u8)
+    imp_p.push_byte(0u8)
+    bs.push_byte(2u8)
+    bs.push_byte(imp_p.len().to_u8())
+    bs.push_bytes(imp_p.view_of())
+    // Memory sec (5): 1 mem, flags=0 (no max), min=2
+    let msec: Vec<u8> = [0x05u8, 0x03u8, 0x01u8, 0x00u8, 0x02u8]
+    bs.push_bytes(msec.view_of())
+    let res = audit_wasm_bytes(bs.view_of())
+    assert(res.ok)
+    assert(!res.zero_imports)
+    assert(res.import_count == 1u64)
+    assert(res.imports[0u64].capability == "wasi:fs")
+    assert(!res.memory_has_max)
+    assert(res.grade == "C" || res.grade == "D")
+}
+
+test "wasm_audit_base64_wrapper_works" {
+    let b64 = "AGFzbQEAAAABBAFgAAADAgEABwcBA25vcAAACgQBAgAL"
+    let out = audit_json("{\"base64\":\"$b64\"}")
+    assert(out.contains("\"ok\":true"))
+    assert(out.contains("\"grade\":\"A\""))
+    assert(out.contains("\"zeroImports\":true"))
+    assert(out.contains("\"name\":\"nop\""))
+}
+
+test "wasm_audit_validates_type_limits_table_and_code_count" {
+    // Unbounded indirect call table -> WASM005
+    let tbl: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x04u8, 0x01u8, 0x70u8, 0x00u8, 0x01u8]
+    let r_tbl = audit_wasm_bytes(tbl.view_of())
+    assert(r_tbl.ok)
+    assert(r_tbl.findings.len() >= 1u64)
+    assert(r_tbl.findings[0u64].code == "WASM005")
+
+    // Invalid memory max < min
+    let bad_mem: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x05u8, 0x04u8, 0x01u8, 0x01u8, 0x0au8, 0x02u8]
+    assert(!audit_wasm_bytes(bad_mem.view_of()).ok)
+
+    // Mismatched Function(2) vs Code(1)
+    let bad_cnt: Vec<u8> = [
+        0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x04u8, 0x01u8, 0x60u8, 0x00u8, 0x00u8,
+        0x03u8, 0x03u8, 0x02u8, 0x00u8, 0x00u8,
+        0x0au8, 0x04u8, 0x01u8, 0x02u8, 0x00u8, 0x0bu8,
+    ]
+    assert(!audit_wasm_bytes(bad_cnt.view_of()).ok)
+
+    // Truncated Type section (cnt=5, 0 body bytes)
+    let bad_type: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x01u8, 0x05u8]
+    assert(!audit_wasm_bytes(bad_type.view_of()).ok)
+}
+
+test "wasm_audit_rejects_bad_magic_and_version" {
+    let b1: Vec<u8> = [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    let b2: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x02u8, 0x00u8, 0x00u8, 0x00u8]
+    let r1 = audit_wasm_bytes(b1.view_of())
+    assert(!r1.ok)
+    let r2 = audit_wasm_bytes(b2.view_of())
+    assert(!r2.ok)
+}
+
+test "verify_property_wasm_audit_bounds_safety_no_trap" {
+    verify.property(.{ seed: 202655u64, trials: 120u64, name: "wasm_truncated_and_fuzz_safe" }) { mut t =>
+        let len = t.pick(36u64)
+        let buf: Vec<u8> = []
+        if t.pick(2u64) == 0u64 && len >= 8u64 {
+            buf.push(0x00u8)
+            buf.push(0x61u8)
+            buf.push(0x73u8)
+            buf.push(0x6du8)
+            buf.push(0x01u8)
+            buf.push(0x00u8)
+            buf.push(0x00u8)
+            buf.push(0x00u8)
+            while buf.len() < len {
+                buf.push(t.pick(256u64).to_u8())
+            }
+        } else {
+            for _i in 0u64..len {
+                buf.push(t.pick(256u64).to_u8())
+            }
+        }
+        let res = audit_wasm_bytes(buf.view_of())
+        // Must always return a valid structured result without trapping
+        res.total_bytes == len && (!res.ok || res.version == 1u32)
+    }
+}

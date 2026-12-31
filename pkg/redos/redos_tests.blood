@@ -1,0 +1,95 @@
+namespace blood_redos
+
+test "redos_detects_classic_eda_nested_quantifiers" {
+    let r1 = analyze_patterns("(a+)+$", "")
+    assert(r1.ok)
+    assert(r1.vulnerable)
+    assert(r1.ambiguity == "EDA")
+    assert(r1.witness.len() > 0u64)
+    assert(r1.witness_paths > 1u64)
+
+    let r2 = analyze_patterns("(a|aa)+", "")
+    assert(r2.ok)
+    assert(r2.vulnerable)
+    assert(r2.ambiguity == "EDA")
+    assert(r2.witness_paths > 1u64)
+}
+
+test "redos_detects_ida_polynomial_overlap" {
+    let r = analyze_patterns("a+a+$", "")
+    assert(r.ok)
+    assert(r.vulnerable)
+    assert(r.ambiguity == "IDA")
+    assert(r.witness_paths > 1u64)
+}
+
+test "redos_safe_linear_regex_passes" {
+    let r = analyze_patterns("^[a-z0-9]+@[a-z0-9]+\\.[a-z]{2,4}$", "")
+    assert(r.ok)
+    assert(!r.vulnerable)
+    assert(r.ambiguity == "none")
+}
+
+test "redos_dfa_subset_and_equivalence" {
+    let eq = analyze_patterns("(a|b)*", "[ab]*")
+    assert(eq.ok)
+    assert(eq.compare_done)
+    assert(eq.relation == "equivalent")
+
+    let sub = analyze_patterns("a+", "a*")
+    assert(sub.ok)
+    assert(sub.relation == "subset")
+    assert(sub.diff_b_minus_a == "")
+
+    let sup = analyze_patterns("[a-z]+", "[a-f]+")
+    assert(sup.ok)
+    assert(sup.relation == "superset")
+    assert(sup.diff_a_minus_b.len() > 0u64)
+}
+
+test "redos_rejects_malformed_patterns" {
+    assert(!analyze_patterns("", "").ok)
+    assert(!analyze_patterns("(abc", "").ok)
+    assert(!analyze_patterns("[z-a]", "").ok)
+    assert(!analyze_patterns("*abc", "").ok)
+    assert(!analyze_patterns("a{5,2}", "").ok)
+    assert(!analyze_patterns("[a-\\n]", "").ok)
+    assert(!analyze_patterns("a^b", "").ok)
+    assert(analyze_json("{\"pattern\":\"(a+)+\"}").contains("\"ambiguity\":\"EDA\""))
+}
+
+test "redos_epsilon_cycles_multichar_ida_and_accepting_witness_paths" {
+    let r_alt_empty = analyze_patterns("(a|)*", "")
+    assert(r_alt_empty.ok && r_alt_empty.vulnerable && r_alt_empty.ambiguity == "EDA" && r_alt_empty.witness_paths >= 2u64)
+
+    let r_opt_star = analyze_patterns("(a?)*", "")
+    assert(r_opt_star.ok && r_opt_star.vulnerable && r_opt_star.ambiguity == "EDA" && r_opt_star.witness_paths >= 2u64)
+
+    let r_star_star = analyze_patterns("(a*)*", "")
+    assert(r_star_star.ok && r_star_star.vulnerable && r_star_star.ambiguity == "EDA" && r_star_star.witness_paths >= 2u64)
+
+    let r_aab = analyze_patterns("a*a*b", "")
+    assert(r_aab.ok && r_aab.vulnerable && r_aab.ambiguity == "IDA" && r_aab.witness_paths > 1u64)
+
+    let r_dot = analyze_patterns(".*a.*a", "")
+    assert(r_dot.ok && r_dot.vulnerable && r_dot.ambiguity == "IDA" && r_dot.witness_paths > 1u64)
+    assert(!r_dot.witness.contains("\u{0}"))
+
+    let r_ab = analyze_patterns("(ab)+.*(ab)+", "")
+    assert(r_ab.ok && r_ab.vulnerable && r_ab.ambiguity == "IDA" && r_ab.witness_paths > 1u64)
+
+    // Truly unambiguous prefix-free alternation stays safe
+    let r_safe = analyze_patterns("(a|ab|abc)+$", "")
+    assert(r_safe.ok && !r_safe.vulnerable)
+}
+
+test "verify_property_redos_witness_and_matcher_soundness" {
+    verify.property(.{ seed: 202633u64, trials: 40u64, name: "redos_eda_witness_ambiguous" }) { mut t =>
+        let chars: Vec<str> = ["a", "b", "x", "0"]
+        let ch = chars[t.pick(chars.len())]
+        let pat = "($ch+)+$"
+        let r = analyze_patterns(pat, "")
+        let safe_str = "$ch$ch$ch"
+        r.ok && r.vulnerable && r.ambiguity == "EDA" && r.witness_paths >= 2u64 && matches_pattern(pat, safe_str) && !matches_pattern(pat, r.witness)
+    }
+}

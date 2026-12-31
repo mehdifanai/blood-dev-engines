@@ -1,0 +1,66 @@
+namespace dev_engines_cli
+
+/// Pure-Blood CLI wrapper over the six zero-capability `blood-dev-engines` libraries.
+/// Zero `std.os.Libc` usage; reads files via `std.sys.Fs` or stdin via `std.sys.Stdio`.
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-dev-engines CLI v0.1.0 (6 zero-capability engines)")
+    std.sys.Stdio.eprintln("Usage:")
+    std.sys.Stdio.eprintln("  dev_engines_cli dagre [FILE|-]")
+    std.sys.Stdio.eprintln("  dev_engines_cli gha [FILE|-]")
+    std.sys.Stdio.eprintln("  dev_engines_cli redos [FILE|-]")
+    std.sys.Stdio.eprintln("  dev_engines_cli pubgrub [FILE|-]")
+    std.sys.Stdio.eprintln("  dev_engines_cli wasm-audit [FILE|-]")
+    std.sys.Stdio.eprintln("  dev_engines_cli doctor [FILE|-]")
+}
+
+priv fn read_raw_bytes(path_opt: Option<str>) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if path_opt is .Some(p) {
+        if p != "-" {
+            return std.sys.Fs.read(p)?
+        }
+    }
+    let raw = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            print_usage()
+            return 2u8
+        }
+        let cmd = args[0u64]
+        let file_arg: Option<str> = if args.len() >= 2u64 {
+            .Some(args[1u64].clone())
+        } else {
+            .None
+        }
+        let raw_bytes = try {
+            read_raw_bytes(file_arg)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("dev_engines_cli: failed to read input")
+                return 1u8
+            }
+        }
+        let out_buf = std.bytes.Bytes.with_capacity(1024u64)
+        match cmd {
+            "dagre" => blood_dagre.layout_bytes_into(raw_bytes.view_of(), mut out_buf)
+            "gha" => blood_gha.audit_bytes_into(raw_bytes.view_of(), mut out_buf)
+            "redos" => blood_redos.analyze_bytes_into(raw_bytes.view_of(), mut out_buf)
+            "pubgrub" => blood_pubgrub.solve_bytes_into(raw_bytes.view_of(), mut out_buf)
+            "wasm-audit" => blood_wasm_audit.audit_bytes_into(raw_bytes.view_of(), mut out_buf)
+            "doctor" => blood_doctor.audit_bytes_into(raw_bytes.view_of(), mut out_buf)
+            _ => {
+                print_usage()
+                return 2u8
+            }
+        }
+        out_buf.push_byte(10u8)
+        let _ = std.sys.Stdio.write_out(out_buf.view_of()) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        0u8
+    }
+}

@@ -1,0 +1,1876 @@
+namespace blood_redos
+
+pub const VERSION: str = "0.1.0"
+
+/// Closed byte interval `[lo, hi]` inside ASCII `0..127`.
+@derive(Copy, Show, Eq)
+pub struct CharRange {
+    pub lo: u8,
+    pub hi: u8,
+}
+
+/// Regex AST stored in a flat indexed arena (avoids deep recursion drops).
+@derive(Show)
+struct AstNode {
+    pub kind: u8,
+    // kind: 0=empty, 1=charset, 2=concat, 3=alt, 4=repeat
+    pub a: u64,
+    pub b: u64,
+    pub min_rep: u64,
+    pub max_rep: u64,
+    // max_rep == 999999 signals unbounded `*`/`+`/`{m,}`
+    pub ranges: Vec<CharRange>,
+}
+
+const MAX_AST_NODES: u64 = 1024u64
+const MAX_NFA_STATES: u64 = 256u64
+const MAX_DFA_STATES: u64 = 160u64
+const UNBOUNDED: u64 = 999999u64
+
+struct Parser {
+    pub src: str,
+    pub pos: u64,
+    pub nodes: Vec<AstNode>,
+    pub anchor_start: bool,
+    pub anchor_end: bool,
+}
+
+priv fn add_range(mut rs: Vec<CharRange>, lo: u8, hi: u8) {
+    if lo <= hi && lo <= 127u8 {
+        let h = if hi > 127u8 { 127u8 } else { hi }
+        rs.push(CharRange { lo: lo, hi: h })
+    }
+}
+
+priv fn negate_ranges(rs: [CharRange]) -> Vec<CharRange> {
+    let covered: Vec<bool> = Vec.filled(128u64, false)
+    for i in 0u64..rs.len() {
+        let r = rs[i]
+        let c = r.lo.to_u64()
+        while c <= r.hi.to_u64() && c < 128u64 {
+            covered[c] = true
+            c += 1u64
+        }
+    }
+    let out: Vec<CharRange> = []
+    let i: u64 = 0u64
+    while i < 128u64 {
+        if !covered[i] {
+            let start = i
+            while i < 128u64 && !covered[i] {
+                i += 1u64
+            }
+            out.push(CharRange { lo: start.to_u8(), hi: (i - 1u64).to_u8() })
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn push_node(mut p: Parser, move node: AstNode) -> Result<u64, str> {
+    if p.nodes.len() >= MAX_AST_NODES {
+        return .Err("regex AST limit exceeded")
+    }
+    let id = p.nodes.len()
+    p.nodes.push(move node)
+    .Ok(id)
+}
+
+priv fn escape_ranges(ch: u8) -> Vec<CharRange> {
+    let rs: Vec<CharRange> = []
+    if ch == 100u8 {
+        // \d
+        add_range(mut rs, 48u8, 57u8)
+    } else if ch == 68u8 {
+        // \D
+        add_range(mut rs, 48u8, 57u8)
+        return negate_ranges(rs.view_of())
+    } else if ch == 119u8 {
+        // \w
+        add_range(mut rs, 48u8, 57u8)
+        add_range(mut rs, 65u8, 90u8)
+        add_range(mut rs, 95u8, 95u8)
+        add_range(mut rs, 97u8, 122u8)
+    } else if ch == 87u8 {
+        // \W
+        add_range(mut rs, 48u8, 57u8)
+        add_range(mut rs, 65u8, 90u8)
+        add_range(mut rs, 95u8, 95u8)
+        add_range(mut rs, 97u8, 122u8)
+        return negate_ranges(rs.view_of())
+    } else if ch == 115u8 {
+        // \s
+        add_range(mut rs, 9u8, 13u8)
+        add_range(mut rs, 32u8, 32u8)
+    } else if ch == 83u8 {
+        // \S
+        add_range(mut rs, 9u8, 13u8)
+        add_range(mut rs, 32u8, 32u8)
+        return negate_ranges(rs.view_of())
+    } else if ch == 110u8 {
+        add_range(mut rs, 10u8, 10u8)
+    } else if ch == 114u8 {
+        add_range(mut rs, 13u8, 13u8)
+    } else if ch == 116u8 {
+        add_range(mut rs, 9u8, 9u8)
+    } else {
+        let clamped = if ch <= 127u8 { ch } else { 63u8 }
+        add_range(mut rs, clamped, clamped)
+    }
+    rs
+}
+
+priv fn parse_class(mut p: Parser) -> Result<u64, str> {
+    p.pos += 1u64
+    let n = p.src.len()
+    let negated = false
+    if p.pos < n && p.src.byte(p.pos) == 94u8 {
+        negated = true
+        p.pos += 1u64
+    }
+    let rs: Vec<CharRange> = []
+    let first = true
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if b == 93u8 && !first {
+            p.pos += 1u64
+            let final_rs = if negated { negate_ranges(rs.view_of()) } else { rs }
+            return push_node(mut p, AstNode { kind: 1u8, a: 0u64, b: 0u64, min_rep: 1u64, max_rep: 1u64, ranges: final_rs })
+        }
+        first = false
+        let lo = b
+        if b == 92u8 {
+            p.pos += 1u64
+            if p.pos >= n {
+                return .Err("unterminated escape in character class")
+            }
+            let esc = p.src.byte(p.pos)
+            p.pos += 1u64
+            if esc == 100u8 || esc == 68u8 || esc == 119u8 || esc == 87u8 || esc == 115u8 || esc == 83u8 {
+                let er = escape_ranges(esc)
+                for k in 0u64..er.len() {
+                    rs.push(er[k])
+                }
+                continue
+            }
+            lo = if esc == 110u8 { 10u8 } else if esc == 114u8 { 13u8 } else if esc == 116u8 { 9u8 } else { esc }
+        } else {
+            p.pos += 1u64
+        }
+        if p.pos + 1u64 < n && p.src.byte(p.pos) == 45u8 && p.src.byte(p.pos + 1u64) != 93u8 {
+            p.pos += 1u64
+            let hi = p.src.byte(p.pos)
+            if hi == 92u8 {
+                p.pos += 1u64
+                if p.pos >= n {
+                    return .Err("unterminated range escape")
+                }
+                let hesc = p.src.byte(p.pos)
+                hi = if hesc == 110u8 { 10u8 } else if hesc == 114u8 { 13u8 } else if hesc == 116u8 { 9u8 } else { hesc }
+            }
+            p.pos += 1u64
+            if hi < lo {
+                return .Err("reversed character class range")
+            }
+            add_range(mut rs, lo, hi)
+        } else {
+            add_range(mut rs, lo, lo)
+        }
+    }
+    .Err("unterminated character class '['")
+}
+
+priv fn parse_atom(mut p: Parser) -> Result<u64, str> {
+    let n = p.src.len()
+    if p.pos >= n {
+        return push_node(mut p, AstNode { kind: 0u8, a: 0u64, b: 0u64, min_rep: 1u64, max_rep: 1u64, ranges: [] })
+    }
+    let b = p.src.byte(p.pos)
+    if b == 40u8 {
+        p.pos += 1u64
+        // Handle non-capturing (?:...) or lookahead-like prefix safely
+        if p.pos + 1u64 < n && p.src.byte(p.pos) == 63u8 && p.src.byte(p.pos + 1u64) == 58u8 {
+            p.pos += 2u64
+        }
+        let inner = match parse_alt(mut p) {
+            .Ok(id) => id
+            .Err(e) => return .Err(e)
+        }
+        if p.pos >= n || p.src.byte(p.pos) != 41u8 {
+            return .Err("unmatched '('")
+        }
+        p.pos += 1u64
+        return .Ok(inner)
+    }
+    if b == 91u8 {
+        return parse_class(mut p)
+    }
+    if b == 46u8 {
+        p.pos += 1u64
+        let rs: Vec<CharRange> = []
+        add_range(mut rs, 0u8, 9u8)
+        add_range(mut rs, 11u8, 127u8)
+        return push_node(mut p, AstNode { kind: 1u8, a: 0u64, b: 0u64, min_rep: 1u64, max_rep: 1u64, ranges: rs })
+    }
+    if b == 94u8 {
+        if p.pos != 0u64 {
+            return .Err("mid-pattern '^' anchor is not supported")
+        }
+        p.pos += 1u64
+        p.anchor_start = true
+        return push_node(mut p, AstNode { kind: 0u8, a: 0u64, b: 0u64, min_rep: 1u64, max_rep: 1u64, ranges: [] })
+    }
+    if b == 36u8 {
+        if p.pos + 1u64 != n {
+            return .Err("mid-pattern '$' anchor is not supported")
+        }
+        p.pos += 1u64
+        p.anchor_end = true
+        return push_node(mut p, AstNode { kind: 0u8, a: 0u64, b: 0u64, min_rep: 1u64, max_rep: 1u64, ranges: [] })
+    }
+    if b == 92u8 {
+        p.pos += 1u64
+        if p.pos >= n {
+            return .Err("trailing backslash")
+        }
+        let esc = p.src.byte(p.pos)
+        p.pos += 1u64
+        return push_node(mut p, AstNode { kind: 1u8, a: 0u64, b: 0u64, min_rep: 1u64, max_rep: 1u64, ranges: escape_ranges(esc) })
+    }
+    if b == 42u8 || b == 43u8 || b == 63u8 {
+        return .Err("nothing to repeat before quantifier")
+    }
+    p.pos += 1u64
+    let rs: Vec<CharRange> = []
+    let ch = if b <= 127u8 { b } else { 63u8 }
+    add_range(mut rs, ch, ch)
+    push_node(mut p, AstNode { kind: 1u8, a: 0u64, b: 0u64, min_rep: 1u64, max_rep: 1u64, ranges: rs })
+}
+
+priv fn parse_small_num(p_src: str, mut pos: u64) -> Option<u64> {
+    let n = p_src.len()
+    let start = pos
+    let val: u64 = 0u64
+    while pos < n {
+        let b = p_src.byte(pos)
+        if b >= 48u8 && b <= 57u8 {
+            if val < 1000u64 {
+                val = val * 10u64 + (b - 48u8).to_u64()
+            }
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    if pos == start {
+        return .None
+    }
+    .Some(val)
+}
+
+priv fn parse_quant(mut p: Parser) -> Result<u64, str> {
+    let atom = match parse_atom(mut p) {
+        .Ok(id) => id
+        .Err(e) => return .Err(e)
+    }
+    let n = p.src.len()
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if b == 42u8 {
+            p.pos += 1u64
+            if p.pos < n && p.src.byte(p.pos) == 63u8 {
+                p.pos += 1u64
+            }
+            atom = match push_node(mut p, AstNode { kind: 4u8, a: atom, b: 0u64, min_rep: 0u64, max_rep: UNBOUNDED, ranges: [] }) {
+                .Ok(id) => id
+                .Err(e) => return .Err(e)
+            }
+        } else if b == 43u8 {
+            p.pos += 1u64
+            if p.pos < n && p.src.byte(p.pos) == 63u8 {
+                p.pos += 1u64
+            }
+            atom = match push_node(mut p, AstNode { kind: 4u8, a: atom, b: 0u64, min_rep: 1u64, max_rep: UNBOUNDED, ranges: [] }) {
+                .Ok(id) => id
+                .Err(e) => return .Err(e)
+            }
+        } else if b == 63u8 {
+            p.pos += 1u64
+            if p.pos < n && p.src.byte(p.pos) == 63u8 {
+                p.pos += 1u64
+            }
+            atom = match push_node(mut p, AstNode { kind: 4u8, a: atom, b: 0u64, min_rep: 0u64, max_rep: 1u64, ranges: [] }) {
+                .Ok(id) => id
+                .Err(e) => return .Err(e)
+            }
+        } else if b == 123u8 {
+            let saved = p.pos
+            p.pos += 1u64
+            let min_opt = parse_small_num(p.src, mut p.pos)
+            if min_opt is .Some(mn) {
+                let mx = mn
+                if p.pos < n && p.src.byte(p.pos) == 44u8 {
+                    p.pos += 1u64
+                    if p.pos < n && p.src.byte(p.pos) == 125u8 {
+                        mx = UNBOUNDED
+                    } else {
+                        let mx_opt = parse_small_num(p.src, mut p.pos)
+                        if mx_opt is .Some(mv) {
+                            mx = if mv > 32u64 { 32u64 } else { mv }
+                        } else {
+                            p.pos = saved
+                            break
+                        }
+                    }
+                }
+                if p.pos < n && p.src.byte(p.pos) == 125u8 {
+                    p.pos += 1u64
+                    if p.pos < n && p.src.byte(p.pos) == 63u8 {
+                        p.pos += 1u64
+                    }
+                    let mn_c = if mn > 32u64 { 32u64 } else { mn }
+                    if mx != UNBOUNDED && mx < mn {
+                        return .Err("invalid quantifier range: min > max")
+                    }
+                    let mx_c = mx
+                    atom = match push_node(mut p, AstNode { kind: 4u8, a: atom, b: 0u64, min_rep: mn_c, max_rep: mx_c, ranges: [] }) {
+                        .Ok(id) => id
+                        .Err(e) => return .Err(e)
+                    }
+                } else {
+                    p.pos = saved
+                    break
+                }
+            } else {
+                p.pos = saved
+                break
+            }
+        } else {
+            break
+        }
+    }
+    .Ok(atom)
+}
+
+priv fn parse_concat(mut p: Parser) -> Result<u64, str> {
+    let n = p.src.len()
+    let has_first = false
+    let cur: u64 = 0u64
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if b == 124u8 || b == 41u8 {
+            break
+        }
+        let next = match parse_quant(mut p) {
+            .Ok(id) => id
+            .Err(e) => return .Err(e)
+        }
+        if !has_first {
+            cur = next
+            has_first = true
+        } else {
+            cur = match push_node(mut p, AstNode { kind: 2u8, a: cur, b: next, min_rep: 1u64, max_rep: 1u64, ranges: [] }) {
+                .Ok(id) => id
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    if !has_first {
+        return push_node(mut p, AstNode { kind: 0u8, a: 0u64, b: 0u64, min_rep: 1u64, max_rep: 1u64, ranges: [] })
+    }
+    .Ok(cur)
+}
+
+priv fn parse_alt(mut p: Parser) -> Result<u64, str> {
+    let left = match parse_concat(mut p) {
+        .Ok(id) => id
+        .Err(e) => return .Err(e)
+    }
+    while p.pos < p.src.len() && p.src.byte(p.pos) == 124u8 {
+        p.pos += 1u64
+        let right = match parse_concat(mut p) {
+            .Ok(id) => id
+            .Err(e) => return .Err(e)
+        }
+        left = match push_node(mut p, AstNode { kind: 3u8, a: left, b: right, min_rep: 1u64, max_rep: 1u64, ranges: [] }) {
+            .Ok(id) => id
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(left)
+}
+
+/// NFA transition over an ASCII byte range `[lo, hi]`.
+@derive(Copy, Show)
+struct NfaTrans {
+    pub lo: u8,
+    pub hi: u8,
+    pub dst: u64,
+}
+
+/// Indexed Thompson NFA.
+struct Nfa {
+    pub start: u64,
+    pub accept: u64,
+    pub eps: Vec<Vec<u64>>,
+    pub trans: Vec<Vec<NfaTrans>>,
+    pub anchor_start: bool,
+    pub anchor_end: bool,
+}
+
+priv fn new_state(mut nfa: Nfa) -> Result<u64, str> {
+    if nfa.eps.len() >= MAX_NFA_STATES {
+        return .Err("NFA state limit exceeded")
+    }
+    let id = nfa.eps.len()
+    nfa.eps.push([])
+    nfa.trans.push([])
+    .Ok(id)
+}
+
+priv fn compile_node(nodes: [AstNode], id: u64, mut nfa: Nfa) -> Result<(u64, u64), str> {
+    let nd = nodes[id].clone()
+    if nd.kind == 0u8 {
+        let s = match new_state(mut nfa) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        return .Ok((s, s))
+    }
+    if nd.kind == 1u8 {
+        let s = match new_state(mut nfa) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let t = match new_state(mut nfa) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        for i in 0u64..nd.ranges.len() {
+            let r = nd.ranges[i]
+            nfa.trans[s].push(NfaTrans { lo: r.lo, hi: r.hi, dst: t })
+        }
+        return .Ok((s, t))
+    }
+    if nd.kind == 2u8 {
+        let (s1, e1) = match compile_node(nodes, nd.a, mut nfa) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let (s2, e2) = match compile_node(nodes, nd.b, mut nfa) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        nfa.eps[e1].push(s2)
+        return .Ok((s1, e2))
+    }
+    if nd.kind == 3u8 {
+        let s = match new_state(mut nfa) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let e = match new_state(mut nfa) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let (s1, e1) = match compile_node(nodes, nd.a, mut nfa) {
+            .Ok(v) => v
+            .Err(err) => return .Err(err)
+        }
+        let (s2, e2) = match compile_node(nodes, nd.b, mut nfa) {
+            .Ok(v) => v
+            .Err(err) => return .Err(err)
+        }
+        nfa.eps[s].push(s1)
+        nfa.eps[s].push(s2)
+        nfa.eps[e1].push(e)
+        nfa.eps[e2].push(e)
+        return .Ok((s, e))
+    }
+    // kind == 4: repeat
+    let cur_s = match new_state(mut nfa) {
+        .Ok(v) => v
+        .Err(err) => return .Err(err)
+    }
+    let cur_e = cur_s
+    for _i in 0u64..nd.min_rep {
+        let (ns, ne) = match compile_node(nodes, nd.a, mut nfa) {
+            .Ok(v) => v
+            .Err(err) => return .Err(err)
+        }
+        nfa.eps[cur_e].push(ns)
+        cur_e = ne
+    }
+    if nd.max_rep == UNBOUNDED {
+        let ls = match new_state(mut nfa) {
+            .Ok(v) => v
+            .Err(err) => return .Err(err)
+        }
+        let le = match new_state(mut nfa) {
+            .Ok(v) => v
+            .Err(err) => return .Err(err)
+        }
+        let (bs, be) = match compile_node(nodes, nd.a, mut nfa) {
+            .Ok(v) => v
+            .Err(err) => return .Err(err)
+        }
+        nfa.eps[cur_e].push(ls)
+        nfa.eps[ls].push(bs)
+        nfa.eps[ls].push(le)
+        nfa.eps[be].push(bs)
+        nfa.eps[be].push(le)
+        return .Ok((cur_s, le))
+    }
+    let extra = nd.max_rep - nd.min_rep
+    for _i in 0u64..extra {
+        let os = match new_state(mut nfa) {
+            .Ok(v) => v
+            .Err(err) => return .Err(err)
+        }
+        let oe = match new_state(mut nfa) {
+            .Ok(v) => v
+            .Err(err) => return .Err(err)
+        }
+        let (bs, be) = match compile_node(nodes, nd.a, mut nfa) {
+            .Ok(v) => v
+            .Err(err) => return .Err(err)
+        }
+        nfa.eps[cur_e].push(os)
+        nfa.eps[os].push(bs)
+        nfa.eps[os].push(oe)
+        nfa.eps[be].push(oe)
+        cur_e = oe
+    }
+    .Ok((cur_s, cur_e))
+}
+
+priv fn compile_regex(pattern: str) -> Result<Nfa, str> {
+    let p = Parser { src: pattern.clone(), pos: 0u64, nodes: [], anchor_start: false, anchor_end: false }
+    let root = match parse_alt(mut p) {
+        .Ok(id) => id
+        .Err(e) => return .Err(e)
+    }
+    if p.pos < p.src.len() {
+        return .Err("unexpected trailing ')'")
+    }
+    let nfa = Nfa { start: 0u64, accept: 0u64, eps: [], trans: [], anchor_start: p.anchor_start, anchor_end: p.anchor_end }
+    let (s, e) = match compile_node(p.nodes.view_of(), root, mut nfa) {
+        .Ok(v) => v
+        .Err(err) => return .Err(err)
+    }
+    nfa.start = s
+    nfa.accept = e
+    .Ok(nfa)
+}
+
+/// Computes epsilon closure of a single NFA state, deduplicated.
+priv fn eps_closure_one(nfa: Nfa, state: u64) -> Vec<u64> {
+    let n = nfa.eps.len()
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let stack: Vec<u64> = [state]
+    let out: Vec<u64> = []
+    seen[state] = true
+    while stack.len() > 0u64 {
+        let u = stack.pop() ?? 0u64
+        out.push(u)
+        let el = nfa.eps[u].view_of()
+        for i in 0u64..el.len() {
+            let v = el[i]
+            if !seen[v] {
+                seen[v] = true
+                stack.push(v)
+            }
+        }
+    }
+    out
+}
+
+priv fn eps_closure_set(nfa: Nfa, states: [u64]) -> Vec<u64> {
+    let n = nfa.eps.len()
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let stack: Vec<u64> = []
+    for i in 0u64..states.len() {
+        let st = states[i]
+        if st < n && !seen[st] {
+            seen[st] = true
+            stack.push(st)
+        }
+    }
+    let out: Vec<u64> = []
+    while stack.len() > 0u64 {
+        let u = stack.pop() ?? 0u64
+        out.push(u)
+        let el = nfa.eps[u].view_of()
+        for i in 0u64..el.len() {
+            let v = el[i]
+            if !seen[v] {
+                seen[v] = true
+                stack.push(v)
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Exact NFA match test (full string).
+pub fn matches_pattern(pattern: str, text: str) -> bool {
+    let nfa = match compile_regex(pattern) {
+        .Ok(v) => v
+        .Err(_e) => return false
+    }
+    matches_nfa(nfa, text)
+}
+
+priv fn matches_nfa(nfa: Nfa, text: str) -> bool {
+    let start_vec: Vec<u64> = [nfa.start]
+    let cur = eps_closure_set(nfa, start_vec.view_of())
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        let nxt: Vec<u64> = []
+        for k in 0u64..cur.len() {
+            let u = cur[k]
+            let tl = nfa.trans[u].view_of()
+            for j in 0u64..tl.len() {
+                let tr = tl[j]
+                if b >= tr.lo && b <= tr.hi {
+                    nxt.push(tr.dst)
+                }
+            }
+        }
+        if nxt.len() == 0u64 {
+            return false
+        }
+        cur = eps_closure_set(nfa, nxt.view_of())
+    }
+    cur.contains(nfa.accept)
+}
+
+/// Counts distinct NFA consuming paths (capped at `cap`) using multiplicity-aware epsilon closure.
+priv fn count_paths_nfa(nfa: Nfa, text: str, cap: u64) -> u64 {
+    let n = nfa.eps.len()
+    let counts: Vec<u64> = Vec.filled(n, 0u64)
+    let start_cl = eps_closure_counts(nfa, nfa.start)
+    for i in 0u64..start_cl.len() {
+        let (s, m) = start_cl[i]
+        counts[s] = if m > cap { cap } else { m }
+    }
+    for pos in 0u64..text.len() {
+        let b = text.byte(pos)
+        let consumed: Vec<u64> = Vec.filled(n, 0u64)
+        for u in 0u64..n {
+            let cu = counts[u]
+            if cu == 0u64 {
+                continue
+            }
+            let tl = nfa.trans[u].view_of()
+            for j in 0u64..tl.len() {
+                let tr = tl[j]
+                if b >= tr.lo && b <= tr.hi {
+                    let sum = consumed[tr.dst] + cu
+                    consumed[tr.dst] = if sum > cap { cap } else { sum }
+                }
+            }
+        }
+        let nxt: Vec<u64> = Vec.filled(n, 0u64)
+        for u in 0u64..n {
+            let cu = consumed[u]
+            if cu == 0u64 {
+                continue
+            }
+            let cl = eps_closure_counts(nfa, u)
+            for k in 0u64..cl.len() {
+                let (v, mult) = cl[k]
+                let add = if cu > cap / 2u64 && mult >= 2u64 { cap } else { cu * mult }
+                let sum = nxt[v] + add
+                nxt[v] = if sum > cap { cap } else { sum }
+            }
+        }
+        counts = nxt
+    }
+    counts[nfa.accept]
+}
+
+/// Builds representative ASCII bytes (one per equivalence class) covering all transitions.
+priv fn eq_class_reps(nfa1: Nfa, has_second: bool, nfa2: Nfa) -> Vec<u8> {
+    let cuts: Vec<bool> = Vec.filled(129u64, false)
+    cuts[0u64] = true
+    cuts[128u64] = true
+    for u in 0u64..nfa1.trans.len() {
+        let tl = nfa1.trans[u].view_of()
+        for j in 0u64..tl.len() {
+            let tr = tl[j]
+            cuts[tr.lo.to_u64()] = true
+            let hi1 = tr.hi.to_u64() + 1u64
+            if hi1 <= 128u64 {
+                cuts[hi1] = true
+            }
+        }
+    }
+    if has_second {
+        for u in 0u64..nfa2.trans.len() {
+            let tl = nfa2.trans[u].view_of()
+            for j in 0u64..tl.len() {
+                let tr = tl[j]
+                cuts[tr.lo.to_u64()] = true
+                let hi1 = tr.hi.to_u64() + 1u64
+                if hi1 <= 128u64 {
+                    cuts[hi1] = true
+                }
+            }
+        }
+    }
+    let printable: Vec<u8> = []
+    let other: Vec<u8> = []
+    for i in 0u64..128u64 {
+        if cuts[i] {
+            // Prefer readable ASCII: lowercase > first digit > first uppercase > other printable
+            let best = i.to_u8()
+            let rank: u8 = 0u8
+            let j = i
+            while j < 128u64 && (j == i || !cuts[j]) {
+                if j >= 97u64 && j <= 122u64 {
+                    best = j.to_u8()
+                    rank = 4u8
+                    break
+                } else if j >= 48u64 && j <= 57u64 && rank < 3u8 {
+                    best = j.to_u8()
+                    rank = 3u8
+                } else if j >= 65u64 && j <= 90u64 && rank < 2u8 {
+                    best = j.to_u8()
+                    rank = 2u8
+                } else if j >= 33u64 && j <= 126u64 && rank < 1u8 {
+                    best = j.to_u8()
+                    rank = 1u8
+                }
+                j += 1u64
+            }
+            if best >= 33u8 && best <= 126u8 {
+                printable.push(best)
+            } else {
+                other.push(best)
+            }
+        }
+    }
+    for i in 0u64..other.len() {
+        printable.push(other[i])
+    }
+    printable
+}
+
+/// Computes epsilon-closure reachability counts (capped at 2) from `state`.
+/// Forward/cross edges AND epsilon-cycle back-edges both signal multiplicity `>= 2`.
+priv fn eps_dfs_counts(nfa: Nfa, u: u64, mut color: [u8], mut counts: [u64]) {
+    color[u] = 1u8
+    let el = nfa.eps[u].view_of()
+    for i in 0u64..el.len() {
+        let v = el[i]
+        if color[v] == 0u8 {
+            counts[v] = 1u64
+            eps_dfs_counts(nfa, v, mut color, mut counts)
+        } else {
+            // Distinct forward/cross epsilon path OR epsilon-cycle back-edge!
+            counts[v] = 2u64
+            let el2 = nfa.eps[v].view_of()
+            for j in 0u64..el2.len() {
+                let w = el2[j]
+                if counts[w] < 2u64 {
+                    counts[w] = 2u64
+                }
+            }
+        }
+    }
+    color[u] = 2u8
+}
+
+priv fn eps_closure_counts(nfa: Nfa, state: u64) -> Vec<(u64, u64)> {
+    let n = nfa.eps.len()
+    let color: Vec<u8> = Vec.filled(n, 0u8)
+    let counts: Vec<u64> = Vec.filled(n, 0u64)
+    counts[state] = 1u64
+    eps_dfs_counts(nfa, state, mut color.items.slice_mut(0u64, n), mut counts.items.slice_mut(0u64, n))
+    // Propagate count=2 forward across epsilon edges (bounded fixed point)
+    let changed = true
+    let iters: u64 = 0u64
+    while changed && iters < n {
+        changed = false
+        iters += 1u64
+        for u in 0u64..n {
+            if counts[u] >= 2u64 {
+                let el = nfa.eps[u].view_of()
+                for i in 0u64..el.len() {
+                    let v = el[i]
+                    if counts[v] < 2u64 {
+                        counts[v] = 2u64
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<(u64, u64)> = []
+    for i in 0u64..n {
+        if counts[i] > 0u64 {
+            out.push((i, counts[i]))
+        }
+    }
+    out
+}
+
+/// Computes raw target transitions after epsilon-closing ONLY the source state `u`.
+/// Avoids conflating epsilon-equivalent source/target pairs as false ambiguity while
+/// accurately preserving multi-path epsilon multiplicity (`multi >= 2`).
+priv fn step_symbol_counts(nfa: Nfa, u: u64, b: u8) -> Vec<(u64, u64)> {
+    let n = nfa.eps.len()
+    let hits: Vec<u64> = Vec.filled(n, 0u64)
+    let cl = eps_closure_counts(nfa, u)
+    for k in 0u64..cl.len() {
+        let (s, mult) = cl[k]
+        let tl = nfa.trans[s].view_of()
+        for j in 0u64..tl.len() {
+            let tr = tl[j]
+            if b >= tr.lo && b <= tr.hi {
+                let sum = hits[tr.dst] + mult
+                hits[tr.dst] = if sum > 2u64 { 2u64 } else { sum }
+            }
+        }
+    }
+    let out: Vec<(u64, u64)> = []
+    for i in 0u64..n {
+        if hits[i] > 0u64 {
+            out.push((i, hits[i]))
+        }
+    }
+    out
+}
+
+/// Finds a short byte string from `start_state` to `target_state` via BFS (returns empty `.Some("")` if same).
+priv fn bfs_word(nfa: Nfa, reps: [u8], start_state: u64, target_state: u64, require_nonempty: bool) -> Option<str> {
+    let n = nfa.eps.len()
+    if !require_nonempty && start_state == target_state {
+        return .Some("")
+    }
+    // Check direct epsilon reachability when nonempty is not required
+    if !require_nonempty {
+        let cl = eps_closure_one(nfa, start_state)
+        if cl.contains(target_state) {
+            return .Some("")
+        }
+    }
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let q_state: Vec<u64> = []
+    let q_word: Vec<str> = []
+    let head: u64 = 0u64
+
+    // Seed with 1-step consuming transitions when nonempty required
+    if require_nonempty {
+        for r in 0u64..reps.len() {
+            let b = reps[r]
+            let st_list = step_symbol_counts(nfa, start_state, b)
+            for j in 0u64..st_list.len() {
+                let (nxt, _cnt) = st_list[j]
+                let wb = std.bytes.Bytes.with_capacity(1u64)
+                wb.push_byte(b)
+                let ws = wb.to_str() ?? "a"
+                if nxt == target_state || eps_closure_one(nfa, nxt).contains(target_state) {
+                    return .Some(ws)
+                }
+                if !visited[nxt] {
+                    visited[nxt] = true
+                    q_state.push(nxt)
+                    q_word.push(ws)
+                }
+            }
+        }
+    } else {
+        visited[start_state] = true
+        q_state.push(start_state)
+        q_word.push("")
+    }
+
+    while head < q_state.len() && q_state.len() < 512u64 {
+        let u = q_state[head]
+        let w = q_word[head].clone()
+        head += 1u64
+        if w.len() >= 16u64 {
+            continue
+        }
+        for r in 0u64..reps.len() {
+            let b = reps[r]
+            let st_list = step_symbol_counts(nfa, u, b)
+            for j in 0u64..st_list.len() {
+                let (nxt, _cnt) = st_list[j]
+                let wb = std.bytes.Bytes.with_capacity(w.len() + 1u64)
+                wb.push_str(w)
+                wb.push_byte(b)
+                let ws = wb.to_str() ?? "a"
+                if nxt == target_state || eps_closure_one(nfa, nxt).contains(target_state) {
+                    return .Some(ws)
+                }
+                if !visited[nxt] {
+                    visited[nxt] = true
+                    q_state.push(nxt)
+                    q_word.push(ws)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn pick_non_matching_byte(nfa: Nfa, state: u64) -> u8 {
+    let candidates: Vec<u8> = [33u8, 64u8, 35u8, 59u8, 126u8, 10u8]
+    for i in 0u64..candidates.len() {
+        let c = candidates[i]
+        let hits = step_symbol_counts(nfa, state, c)
+        if hits.len() == 0u64 {
+            return c
+        }
+    }
+    33u8
+}
+
+/// Checks if `state` can consume all bytes of `word` and remain at `state` (self-loop overlap).
+priv fn state_loops_on_word(nfa: Nfa, state: u64, word: str) -> bool {
+    let cur = state
+    for i in 0u64..word.len() {
+        let b = word.byte(i)
+        let hits = step_symbol_counts(nfa, cur, b)
+        let stayed = false
+        for j in 0u64..hits.len() {
+            let (d, _c) = hits[j]
+            if d == state {
+                stayed = true
+                break
+            }
+        }
+        if !stayed {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_printable_ascii(b: u8) -> bool {
+    b >= 33u8 && b <= 126u8
+}
+
+/// Searches for a shortest bridging word from `p` to `q` whose bytes all self-loop on `p`.
+priv fn bfs_overlap_bridge(nfa: Nfa, reps: [u8], p: u64, q: u64, sym: u8) -> Option<str> {
+    let n = nfa.eps.len()
+    let cl = eps_closure_one(nfa, p)
+    if cl.contains(q) {
+        return .Some("")
+    }
+    // Single-step check with `sym` first for minimal clean witness
+    let s1 = step_symbol_counts(nfa, p, sym)
+    for j in 0u64..s1.len() {
+        let (nxt, _c) = s1[j]
+        if nxt == q {
+            let wb = std.bytes.Bytes.with_capacity(1u64)
+            wb.push_byte(sym)
+            return .Some(wb.to_str() ?? "a")
+        }
+    }
+    let visited: Vec<bool> = Vec.filled(n, false)
+    visited[p] = true
+    let q_state: Vec<u64> = [p]
+    let q_word: Vec<str> = [""]
+    let head: u64 = 0u64
+    while head < q_state.len() && q_state.len() < 128u64 {
+        let u = q_state[head]
+        let w = q_word[head].clone()
+        head += 1u64
+        if w.len() >= 6u64 {
+            continue
+        }
+        for r in 0u64..reps.len() {
+            let b = reps[r]
+            // Only traverse bytes on which `p` can also stay in its loop!
+            let p_stays = step_symbol_counts(nfa, p, b)
+            let p_ok = false
+            for pk in 0u64..p_stays.len() {
+                let (pd, _pc) = p_stays[pk]
+                if pd == p {
+                    p_ok = true
+                    break
+                }
+            }
+            if !p_ok {
+                continue
+            }
+            let st_list = step_symbol_counts(nfa, u, b)
+            for j in 0u64..st_list.len() {
+                let (nxt, _c) = st_list[j]
+                let wb = std.bytes.Bytes.with_capacity(w.len() + 1u64)
+                wb.push_str(w)
+                wb.push_byte(b)
+                let ws = wb.to_str() ?? "a"
+                if nxt == q {
+                    return .Some(ws)
+                }
+                if !visited[nxt] {
+                    visited[nxt] = true
+                    q_state.push(nxt)
+                    q_word.push(ws)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Complete ReDoS & equivalence analysis output.
+@derive(Show)
+pub struct RedosResult {
+    pub ok: bool,
+    pub error: str,
+    pub pattern: str,
+    pub vulnerable: bool,
+    pub ambiguity: str,
+    pub complexity: str,
+    pub prefix: str,
+    pub pump: str,
+    pub suffix: str,
+    pub witness: str,
+    pub witness_paths: u64,
+    pub nfa_states: u64,
+    pub compare_done: bool,
+    pub relation: str,
+    pub diff_a_minus_b: str,
+    pub diff_b_minus_a: str,
+}
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() * count)
+    for _i in 0u64..count {
+        b.push_str(s)
+    }
+    b.to_str() ?? ""
+}
+
+/// Detects whether any epsilon-reachable state from `start` participates in a non-trivial epsilon cycle.
+priv fn find_eps_cycle_state(nfa: Nfa, reach: [bool]) -> Option<u64> {
+    let n = nfa.eps.len()
+    for s in 0u64..n {
+        if !reach[s] && s != nfa.start {
+            continue
+        }
+        let el = nfa.eps[s].view_of()
+        if el.len() == 0u64 {
+            continue
+        }
+        // BFS from direct epsilon neighbors of s looking for s
+        let seen: Vec<bool> = Vec.filled(n, false)
+        let q: Vec<u64> = []
+        for i in 0u64..el.len() {
+            let v = el[i]
+            if v == s {
+                return .Some(s)
+            }
+            if !seen[v] {
+                seen[v] = true
+                q.push(v)
+            }
+        }
+        let h: u64 = 0u64
+        while h < q.len() {
+            let u = q[h]
+            h += 1u64
+            let e2 = nfa.eps[u].view_of()
+            for j in 0u64..e2.len() {
+                let w = e2[j]
+                if w == s {
+                    return .Some(s)
+                }
+                if !seen[w] {
+                    seen[w] = true
+                    q.push(w)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Returns true if `state` can return to itself after consuming all bytes of `word`.
+priv fn state_cycles_on_word(nfa: Nfa, state: u64, word: str) -> bool {
+    if word.is_empty() {
+        return false
+    }
+    let cur: Vec<u64> = [state]
+    for i in 0u64..word.len() {
+        let b = word.byte(i)
+        let nxt: Vec<u64> = []
+        for k in 0u64..cur.len() {
+            let hits = step_symbol_counts(nfa, cur[k], b)
+            for j in 0u64..hits.len() {
+                let (d, _c) = hits[j]
+                if !nxt.contains(d) {
+                    nxt.push(d)
+                }
+            }
+        }
+        if nxt.len() == 0u64 {
+            return false
+        }
+        cur = nxt
+    }
+    cur.contains(state)
+}
+
+/// Finds a shortest non-empty printable cycle word of length 2..3 back to `state`.
+priv fn find_short_cycle_word(nfa: Nfa, reps: [u8], state: u64) -> Option<str> {
+    let q_st: Vec<u64> = []
+    let q_w: Vec<str> = []
+    for r in 0u64..reps.len() {
+        let b = reps[r]
+        if !is_printable_ascii(b) {
+            continue
+        }
+        let hits = step_symbol_counts(nfa, state, b)
+        for j in 0u64..hits.len() {
+            let (nxt, _c) = hits[j]
+            if nxt != state && q_st.len() < 48u64 {
+                let wb = std.bytes.Bytes.with_capacity(1u64)
+                wb.push_byte(b)
+                q_st.push(nxt)
+                q_w.push(wb.to_str() ?? "a")
+            }
+        }
+    }
+    let head: u64 = 0u64
+    while head < q_st.len() {
+        let u = q_st[head]
+        let w = q_w[head].clone()
+        head += 1u64
+        if w.len() >= 3u64 {
+            continue
+        }
+        for r in 0u64..reps.len() {
+            let b = reps[r]
+            if !is_printable_ascii(b) {
+                continue
+            }
+            let hits = step_symbol_counts(nfa, u, b)
+            for j in 0u64..hits.len() {
+                let (nxt, _c) = hits[j]
+                let wb = std.bytes.Bytes.with_capacity(w.len() + 1u64)
+                wb.push_str(w)
+                wb.push_byte(b)
+                let ws = wb.to_str() ?? "a"
+                if nxt == state {
+                    return .Some(ws)
+                }
+                if w.len() < 2u64 && q_st.len() < 96u64 {
+                    q_st.push(nxt)
+                    q_w.push(ws)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Checks if `p` can reach `q` after one or more complete repetitions of `word`.
+priv fn word_reaches_state(nfa: Nfa, p: u64, q: u64, word: str) -> bool {
+    let cur: Vec<u64> = [p]
+    for _step in 0u64..2u64 {
+        for i in 0u64..word.len() {
+            let b = word.byte(i)
+            let nxt: Vec<u64> = []
+            for k in 0u64..cur.len() {
+                let hits = step_symbol_counts(nfa, cur[k], b)
+                for j in 0u64..hits.len() {
+                    let (d, _c) = hits[j]
+                    if !nxt.contains(d) {
+                        nxt.push(d)
+                    }
+                }
+            }
+            cur = nxt
+        }
+        if cur.contains(q) {
+            return true
+        }
+    }
+    false
+}
+
+/// Product-graph ambiguity detector for a compiled NFA.
+/// Detects:
+/// - EDA (exponential): a reachable state `q` with two distinct non-empty paths back to `q` on the same word `v`.
+/// - IDA (polynomial): two distinct reachable states `p != q` with cycles on the same word `v` where `p` reaches `q`.
+priv fn detect_ambiguity(pattern: str, nfa: Nfa, reps: [u8]) -> RedosResult {
+    let n = nfa.eps.len()
+    // Precompute states that are both reachable from start AND co-reachable to accept
+    let reach: Vec<bool> = Vec.filled(n, false)
+    let r_q: Vec<u64> = [nfa.start]
+    reach[nfa.start] = true
+    let r_h: u64 = 0u64
+    while r_h < r_q.len() {
+        let u = r_q[r_h]
+        r_h += 1u64
+        for ri in 0u64..reps.len() {
+            let sts = step_symbol_counts(nfa, u, reps[ri])
+            for j in 0u64..sts.len() {
+                let (v, _c) = sts[j]
+                if !reach[v] {
+                    reach[v] = true
+                    r_q.push(v)
+                }
+            }
+        }
+    }
+    // Keep states reachable via raw transitions that can consume at least one symbol (via eps-closure)
+    let active_states: Vec<u64> = []
+    for u in 0u64..n {
+        if reach[u] {
+            let cl = eps_closure_one(nfa, u)
+            let can_step = false
+            for ci in 0u64..cl.len() {
+                if nfa.trans[cl[ci]].len() > 0u64 {
+                    can_step = true
+                    break
+                }
+            }
+            if can_step {
+                active_states.push(u)
+            }
+        }
+    }
+
+    // Build direct epsilon-expanded edge table (u -> [(dst, sym, multi)])
+    let adj: Vec<Vec<(u64, u8, u64)>> = []
+    for u in 0u64..n {
+        let row: Vec<(u64, u8, u64)> = []
+        if reach[u] {
+            for ri in 0u64..reps.len() {
+                let b = reps[ri]
+                let sts = step_symbol_counts(nfa, u, b)
+                for j in 0u64..sts.len() {
+                    let (v, c) = sts[j]
+                    row.push((v, b, c))
+                }
+            }
+        }
+        adj.push(row)
+    }
+
+    // 0. Epsilon-cycle EDA check: catches `(a|)*`, `(a?)*`, `(?:|a)*` (unbounded empty-string looping)
+    if find_eps_cycle_state(nfa, reach.view_of()) is .Some(cyc_s) {
+        let prefix = bfs_word(nfa, reps, nfa.start, cyc_s, false) ?? ""
+        let fail_b = pick_non_matching_byte(nfa, cyc_s)
+        let sb = std.bytes.Bytes.with_capacity(1u64)
+        sb.push_byte(fail_b)
+        let suffix = sb.to_str() ?? "!"
+        let pump_opt = bfs_word(nfa, reps, cyc_s, cyc_s, true)
+        let pump = pump_opt ?? ""
+        let witness = if pump.is_empty() {
+            "$prefix$suffix"
+        } else {
+            "$prefix${repeat_str(pump, 6u64)}$suffix"
+        }
+        let tail = bfs_word(nfa, reps, cyc_s, nfa.accept, false) ?? ""
+        let check_w = if pump.is_empty() {
+            "$prefix$tail"
+        } else {
+            "$prefix${repeat_str(pump, 5u64)}$tail"
+        }
+        let paths = count_paths_nfa(nfa, check_w, 100000u64)
+        if paths < 2u64 {
+            paths = 2u64
+        }
+        return RedosResult {
+            ok: true,
+            error: "",
+            pattern: pattern.clone(),
+            vulnerable: true,
+            ambiguity: "EDA",
+            complexity: "exponential (O(2^n))",
+            prefix: prefix,
+            pump: if pump.is_empty() { "ε" } else { pump },
+            suffix: suffix,
+            witness: witness,
+            witness_paths: paths,
+            nfa_states: n,
+            compare_done: false,
+            relation: "n/a",
+            diff_a_minus_b: "",
+            diff_b_minus_a: "",
+        }
+    }
+
+    // 1. EDA Check: for each active state q, BFS over `(s1, s2, diverged)` starting from `(q, q, false)`
+    // looking for `(q, q, true)` on a non-empty word!
+    let eda_found = false
+    let eda_state: u64 = 0u64
+    let eda_pump = ""
+    let max_active = if active_states.len() > 64u64 { 64u64 } else { active_states.len() }
+    for ai in 0u64..max_active {
+        let q = active_states[ai]
+        if adj[q].len() == 0u64 {
+            continue
+        }
+        // State index key = (s1 * n + s2) * 2 + div_bit
+        let limit = n * n * 2u64
+        if limit > 131072u64 {
+            continue
+        }
+        let seen: Vec<bool> = Vec.filled(limit, false)
+        let q_s1: Vec<u64> = []
+        let q_s2: Vec<u64> = []
+        let q_div: Vec<bool> = []
+        let q_w: Vec<str> = []
+
+        // Seed 1-symbol moves from (q, q)
+        let row = adj[q].view_of()
+        for e1 in 0u64..row.len() {
+            let (d1, b1, c1) = row[e1]
+            for e2 in 0u64..row.len() {
+                let (d2, b2, c2) = row[e2]
+                if b1 != b2 {
+                    continue
+                }
+                let is_div = (d1 != d2) || (c1 >= 2u64) || (c2 >= 2u64)
+                let wb = std.bytes.Bytes.with_capacity(1u64)
+                wb.push_byte(b1)
+                let ws = wb.to_str() ?? "a"
+                if d1 == q && d2 == q && is_div {
+                    eda_found = true
+                    eda_state = q
+                    eda_pump = ws
+                    break
+                }
+                let div_i: u64 = if is_div { 1u64 } else { 0u64 }
+                let key = (d1 * n + d2) * 2u64 + div_i
+                if !seen[key] && q_s1.len() < 400u64 {
+                    seen[key] = true
+                    q_s1.push(d1)
+                    q_s2.push(d2)
+                    q_div.push(is_div)
+                    q_w.push(ws)
+                }
+            }
+            if eda_found {
+                break
+            }
+        }
+        let hd: u64 = 0u64
+        while !eda_found && hd < q_s1.len() {
+            let s1 = q_s1[hd]
+            let s2 = q_s2[hd]
+            let dv = q_div[hd]
+            let w = q_w[hd].clone()
+            hd += 1u64
+            if w.len() >= 6u64 {
+                continue
+            }
+            let r1 = adj[s1].view_of()
+            let r2 = adj[s2].view_of()
+            for e1 in 0u64..r1.len() {
+                let (d1, b1, c1) = r1[e1]
+                for e2 in 0u64..r2.len() {
+                    let (d2, b2, c2) = r2[e2]
+                    if b1 != b2 {
+                        continue
+                    }
+                    let ndiv = dv || (d1 != d2) || (c1 >= 2u64) || (c2 >= 2u64)
+                    let wb = std.bytes.Bytes.with_capacity(w.len() + 1u64)
+                    wb.push_str(w)
+                    wb.push_byte(b1)
+                    let ws = wb.to_str() ?? "a"
+                    if d1 == q && d2 == q && ndiv {
+                        eda_found = true
+                        eda_state = q
+                        eda_pump = ws
+                        break
+                    }
+                    let div_i: u64 = if ndiv { 1u64 } else { 0u64 }
+                    let key = (d1 * n + d2) * 2u64 + div_i
+                    if !seen[key] && q_s1.len() < 400u64 {
+                        seen[key] = true
+                        q_s1.push(d1)
+                        q_s2.push(d2)
+                        q_div.push(ndiv)
+                        q_w.push(ws)
+                    }
+                }
+                if eda_found {
+                    break
+                }
+            }
+        }
+        if eda_found {
+            break
+        }
+    }
+
+    if eda_found {
+        let prefix = bfs_word(nfa, reps, nfa.start, eda_state, false) ?? ""
+        let fail_b = pick_non_matching_byte(nfa, eda_state)
+        let sb = std.bytes.Bytes.with_capacity(1u64)
+        sb.push_byte(fail_b)
+        let suffix = sb.to_str() ?? "!"
+        let witness = "$prefix${repeat_str(eda_pump, 6u64)}$suffix"
+        let tail = bfs_word(nfa, reps, eda_state, nfa.accept, false) ?? ""
+        let check_w = "$prefix${repeat_str(eda_pump, 5u64)}$tail"
+        let paths = count_paths_nfa(nfa, check_w, 100000u64)
+        return RedosResult {
+            ok: true,
+            error: "",
+            pattern: pattern.clone(),
+            vulnerable: true,
+            ambiguity: "EDA",
+            complexity: "exponential (O(2^n))",
+            prefix: prefix,
+            pump: eda_pump,
+            suffix: suffix,
+            witness: witness,
+            witness_paths: paths,
+            nfa_states: n,
+            compare_done: false,
+            relation: "n/a",
+            diff_a_minus_b: "",
+            diff_b_minus_a: "",
+        }
+    }
+
+    // 2. IDA Check (polynomial): state p loops on symbol b, reaches distinct q != p (via 0..k steps), q also loops on symbol b
+    let ida_found = false
+    let ida_p: u64 = 0u64
+    let ida_q: u64 = 0u64
+    let ida_sym: u8 = 97u8
+    let ida_mid = ""
+
+    // Collect self-loop symbols per active state (1-step or 2-step)
+    let self_syms: Vec<Vec<u8>> = []
+    for _u in 0u64..n {
+        self_syms.push([])
+    }
+    for ai in 0u64..max_active {
+        let u = active_states[ai]
+        let row = adj[u].view_of()
+        for e in 0u64..row.len() {
+            let (d, b, _c) = row[e]
+            if d == u && !self_syms[u].contains(b) {
+                self_syms[u].push(b)
+            }
+        }
+    }
+
+    for i in 0u64..max_active {
+        let p = active_states[i]
+        let psyms = self_syms[p].view_of()
+        if psyms.len() == 0u64 {
+            continue
+        }
+        for j in 0u64..max_active {
+            if i == j {
+                continue
+            }
+            let q = active_states[j]
+            let qsyms = self_syms[q].view_of()
+            if qsyms.len() == 0u64 {
+                continue
+            }
+            for k in 0u64..psyms.len() {
+                let sym = psyms[k]
+                if self_syms[q].contains(sym) {
+                    if bfs_overlap_bridge(nfa, reps, p, q, sym) is .Some(mid) {
+                        if mid.is_empty() || state_loops_on_word(nfa, p, mid) {
+                            let prefer = !ida_found || (!is_printable_ascii(ida_sym) && is_printable_ascii(sym))
+                            if prefer {
+                                ida_found = true
+                                ida_p = p
+                                ida_q = q
+                                ida_sym = sym
+                                ida_mid = mid
+                            }
+                            if is_printable_ascii(ida_sym) {
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if ida_found && is_printable_ascii(ida_sym) {
+                break
+            }
+        }
+        if ida_found && is_printable_ascii(ida_sym) {
+            break
+        }
+    }
+
+    if ida_found {
+        let prefix = bfs_word(nfa, reps, nfa.start, ida_p, false) ?? ""
+        let pb = std.bytes.Bytes.with_capacity(1u64)
+        pb.push_byte(ida_sym)
+        let pump = pb.to_str() ?? "a"
+        let fail_b = pick_non_matching_byte(nfa, ida_q)
+        let sb = std.bytes.Bytes.with_capacity(1u64)
+        sb.push_byte(fail_b)
+        let suffix = sb.to_str() ?? "!"
+        let witness = "$prefix${repeat_str(pump, 6u64)}$ida_mid${repeat_str(pump, 6u64)}$suffix"
+        let tail = bfs_word(nfa, reps, ida_q, nfa.accept, false) ?? ""
+        let check_w = "$prefix${repeat_str(pump, 4u64)}$ida_mid${repeat_str(pump, 4u64)}$tail"
+        let paths = count_paths_nfa(nfa, check_w, 10000u64)
+        // If `pump` differs from a bridge char (e.g. `.*a.*a` picking `0` with bridge `a0`),
+        // try pumping a shared bridge byte to demonstrate true polynomial path multiplicity.
+        if paths < 2u64 && !ida_mid.is_empty() {
+            for mi in 0u64..ida_mid.len() {
+                let mb = ida_mid.byte(mi)
+                if mb != ida_sym && self_syms[ida_p].contains(mb) && self_syms[ida_q].contains(mb) {
+                    let mbb = std.bytes.Bytes.with_capacity(1u64)
+                    mbb.push_byte(mb)
+                    let mbs = mbb.to_str() ?? "a"
+                    let alt_check = "$prefix${repeat_str(mbs, 8u64)}$tail"
+                    let alt_paths = count_paths_nfa(nfa, alt_check, 10000u64)
+                    if alt_paths >= 2u64 {
+                        pump = mbs
+                        witness = "$prefix${repeat_str(pump, 10u64)}$suffix"
+                        paths = alt_paths
+                        break
+                    }
+                }
+            }
+        }
+        return RedosResult {
+            ok: true,
+            error: "",
+            pattern: pattern.clone(),
+            vulnerable: true,
+            ambiguity: "IDA",
+            complexity: "polynomial (O(n^2))",
+            prefix: prefix,
+            pump: pump,
+            suffix: suffix,
+            witness: witness,
+            witness_paths: paths,
+            nfa_states: n,
+            compare_done: false,
+            relation: "n/a",
+            diff_a_minus_b: "",
+            diff_b_minus_a: "",
+        }
+    }
+
+    // 2b. Multi-char IDA Check (e.g. `(ab)+.*(ab)+`): short cycle word of len 2..3 shared by distinct reachable states
+    for i in 0u64..max_active {
+        let p = active_states[i]
+        if find_short_cycle_word(nfa, reps, p) is .Some(cw) {
+            for j in 0u64..max_active {
+                if i == j {
+                    continue
+                }
+                let q = active_states[j]
+                if state_cycles_on_word(nfa, q, cw) && word_reaches_state(nfa, p, q, cw) {
+                    let prefix = bfs_word(nfa, reps, nfa.start, p, false) ?? ""
+                    let fail_b = pick_non_matching_byte(nfa, q)
+                    let sb = std.bytes.Bytes.with_capacity(1u64)
+                    sb.push_byte(fail_b)
+                    let suffix = sb.to_str() ?? "!"
+                    let witness = "$prefix${repeat_str(cw, 6u64)}$suffix"
+                    let tail = bfs_word(nfa, reps, q, nfa.accept, false) ?? ""
+                    let check_w = "$prefix${repeat_str(cw, 6u64)}$tail"
+                    let paths = count_paths_nfa(nfa, check_w, 10000u64)
+                    return RedosResult {
+                        ok: true,
+                        error: "",
+                        pattern: pattern.clone(),
+                        vulnerable: true,
+                        ambiguity: "IDA",
+                        complexity: "polynomial (O(n^2))",
+                        prefix: prefix,
+                        pump: cw,
+                        suffix: suffix,
+                        witness: witness,
+                        witness_paths: paths,
+                        nfa_states: n,
+                        compare_done: false,
+                        relation: "n/a",
+                        diff_a_minus_b: "",
+                        diff_b_minus_a: "",
+                    }
+                }
+            }
+        }
+    }
+
+    RedosResult {
+        ok: true,
+        error: "",
+        pattern: pattern.clone(),
+        vulnerable: false,
+        ambiguity: "none",
+        complexity: "linear (O(n))",
+        prefix: "",
+        pump: "",
+        suffix: "",
+        witness: "",
+        witness_paths: 1u64,
+        nfa_states: n,
+        compare_done: false,
+        relation: "n/a",
+        diff_a_minus_b: "",
+        diff_b_minus_a: "",
+    }
+}
+
+priv fn step_nfa_set(nfa: Nfa, states: [u64], b: u8) -> Vec<u64> {
+    let nxt: Vec<u64> = []
+    for k in 0u64..states.len() {
+        let u = states[k]
+        let tl = nfa.trans[u].view_of()
+        for j in 0u64..tl.len() {
+            let tr = tl[j]
+            if b >= tr.lo && b <= tr.hi {
+                nxt.push(tr.dst)
+            }
+        }
+    }
+    eps_closure_set(nfa, nxt.view_of())
+}
+
+priv fn set_key(s1: [u64], s2: [u64]) -> str {
+    let b = std.bytes.Bytes.with_capacity(s1.len() * 3u64 + s2.len() * 3u64 + 4u64)
+    for i in 0u64..s1.len() {
+        if i > 0u64 {
+            b.push_byte(44u8)
+        }
+        b.push_u64(s1[i])
+    }
+    b.push_byte(124u8)
+    for i in 0u64..s2.len() {
+        if i > 0u64 {
+            b.push_byte(44u8)
+        }
+        b.push_u64(s2[i])
+    }
+    b.to_str() ?? ""
+}
+
+/// Product subset-construction equivalence checker for bounded ASCII regexes `R1` and `R2`.
+/// Returns `(relation, witness_a_minus_b, witness_b_minus_a)`.
+priv fn check_equivalence(nfa1: Nfa, nfa2: Nfa) -> (str, str, str) {
+    let reps = eq_class_reps(nfa1, true, nfa2)
+    let sv1: Vec<u64> = [nfa1.start]
+    let sv2: Vec<u64> = [nfa2.start]
+    let start1 = eps_closure_set(nfa1, sv1.view_of())
+    let start2 = eps_closure_set(nfa2, sv2.view_of())
+
+    let seen: Set<str> = Set.new()
+    let q1: Vec<Vec<u64>> = [start1.clone()]
+    let q2: Vec<Vec<u64>> = [start2.clone()]
+    let qw: Vec<str> = [""]
+    seen.insert(set_key(start1.view_of(), start2.view_of()))
+
+    let has_a_not_b = false
+    let has_b_not_a = false
+    let diff_ab = ""
+    let diff_ba = ""
+
+    let head: u64 = 0u64
+    let truncated = false
+    while head < q1.len() {
+        let s1 = q1[head].clone()
+        let s2 = q2[head].clone()
+        let w = qw[head].clone()
+        head += 1u64
+        let acc1 = s1.contains(nfa1.accept)
+        let acc2 = s2.contains(nfa2.accept)
+        if acc1 && !acc2 && !has_a_not_b {
+            has_a_not_b = true
+            diff_ab = w.clone()
+        }
+        if acc2 && !acc1 && !has_b_not_a {
+            has_b_not_a = true
+            diff_ba = w.clone()
+        }
+        if has_a_not_b && has_b_not_a {
+            break
+        }
+        for ri in 0u64..reps.len() {
+            let b = reps[ri]
+            let n1 = step_nfa_set(nfa1, s1.view_of(), b)
+            let n2 = step_nfa_set(nfa2, s2.view_of(), b)
+            let k = set_key(n1.view_of(), n2.view_of())
+            if !seen.contains(k) {
+                if q1.len() >= MAX_DFA_STATES {
+                    truncated = true
+                    break
+                }
+                seen.insert(k)
+                q1.push(n1)
+                q2.push(n2)
+                let wb = std.bytes.Bytes.with_capacity(w.len() + 1u64)
+                wb.push_str(w)
+                wb.push_byte(b)
+                qw.push(wb.to_str() ?? "")
+            }
+        }
+        if truncated {
+            break
+        }
+    }
+
+    if !has_a_not_b && !has_b_not_a {
+        if truncated {
+            return ("unknown_limit", "", "")
+        }
+        return ("equivalent", "", "")
+    }
+    if !has_a_not_b && has_b_not_a {
+        return ("subset", "", diff_ba)
+    }
+    if has_a_not_b && !has_b_not_a {
+        return ("superset", diff_ab, "")
+    }
+    ("incomparable", diff_ab, diff_ba)
+}
+
+/// Analyzes regex pattern (and optional second pattern for DFA subset/equivalence check).
+pub fn analyze_patterns(pattern: str, compare_to: str) -> RedosResult {
+    if pattern.is_empty() {
+        return RedosResult {
+            ok: false, error: "empty regex pattern", pattern: "", vulnerable: false,
+            ambiguity: "none", complexity: "", prefix: "", pump: "", suffix: "",
+            witness: "", witness_paths: 0u64, nfa_states: 0u64, compare_done: false,
+            relation: "n/a", diff_a_minus_b: "", diff_b_minus_a: "",
+        }
+    }
+    let nfa = match compile_regex(pattern) {
+        .Ok(v) => v
+        .Err(e) => return RedosResult {
+            ok: false, error: e, pattern: pattern.clone(), vulnerable: false,
+            ambiguity: "none", complexity: "", prefix: "", pump: "", suffix: "",
+            witness: "", witness_paths: 0u64, nfa_states: 0u64, compare_done: false,
+            relation: "n/a", diff_a_minus_b: "", diff_b_minus_a: "",
+        }
+    }
+    let dummy_nfa = Nfa { start: 0u64, accept: 0u64, eps: [], trans: [], anchor_start: false, anchor_end: false }
+    let reps = eq_class_reps(nfa, false, dummy_nfa)
+    let res = detect_ambiguity(pattern, nfa, reps.view_of())
+
+    if !compare_to.is_empty() {
+        let nfa2 = match compile_regex(compare_to) {
+            .Ok(v) => v
+            .Err(e) => return RedosResult {
+                ok: false, error: "compareTo: $e", pattern: pattern.clone(), vulnerable: res.vulnerable,
+                ambiguity: res.ambiguity, complexity: res.complexity, prefix: res.prefix,
+                pump: res.pump, suffix: res.suffix, witness: res.witness,
+                witness_paths: res.witness_paths, nfa_states: res.nfa_states,
+                compare_done: false, relation: "error", diff_a_minus_b: "", diff_b_minus_a: "",
+            }
+        }
+        let (rel, dab, dba) = check_equivalence(nfa, nfa2)
+        res.compare_done = true
+        res.relation = rel
+        res.diff_a_minus_b = dab
+        res.diff_b_minus_a = dba
+    }
+    res
+}
+
+priv fn parse_input(input: [u8]) -> Result<(str, str), str> {
+    if input.len() == 0u64 {
+        return .Err("empty input")
+    }
+    let raw = std.text.from_utf8_slice(input) catch {
+        std.Malformed { .. } => return .Err("input is not valid UTF-8")
+    }
+    let trimmed = raw.trim()
+    if trimmed.starts_with("{") {
+        let c = std.json.Cursor.new(input)
+        let pat = ""
+        let cmp = ""
+        let ok = try {
+            let done = false
+            while !done {
+                let fo = c.next_field()?
+                if fo is .Some(f) {
+                    let k = f.key_str()?
+                    if k == "pattern" || k == "regex" {
+                        pat = f.value.as_str()?
+                    } else if k == "compareTo" || k == "compare_to" || k == "other" {
+                        cmp = f.value.as_str()?
+                    } else {
+                        let _sk = f.value
+_sk.skip_value()?
+                    }
+                } else {
+                    done = true
+                }
+            }
+            if !c.at_end() {
+                return .Err("trailing tokens after JSON object")
+            }
+            true
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if !ok {
+            return .Err("malformed JSON wrapper")
+        }
+        return .Ok((pat, cmp))
+    }
+    .Ok((trimmed, ""))
+}
+
+/// Writes ReDoS & equivalence analysis JSON into `out`.
+pub fn analyze_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
+    let parsed = parse_input(input)
+    let res = match parsed {
+        .Ok((pat, cmp)) => analyze_patterns(pat, cmp)
+        .Err(msg) => RedosResult {
+            ok: false, error: msg, pattern: "", vulnerable: false,
+            ambiguity: "none", complexity: "", prefix: "", pump: "", suffix: "",
+            witness: "", witness_paths: 0u64, nfa_states: 0u64, compare_done: false,
+            relation: "n/a", diff_a_minus_b: "", diff_b_minus_a: "",
+        }
+    }
+    if !res.ok {
+        out.push_str("{\"ok\":false,\"error\":")
+        std.json.push_str(mut out, res.error)
+        out.push_str("}")
+        return
+    }
+    out.push_str("{\"ok\":true,\"pattern\":")
+    std.json.push_str(mut out, res.pattern)
+    out.push_str(",\"vulnerable\":")
+    out.push_str(if res.vulnerable { "true" } else { "false" })
+    out.push_str(",\"ambiguity\":")
+    std.json.push_str(mut out, res.ambiguity)
+    out.push_str(",\"complexity\":")
+    std.json.push_str(mut out, res.complexity)
+    out.push_str(",\"nfaStates\":")
+    out.push_u64(res.nfa_states)
+    out.push_str(",\"witnessPaths\":")
+    out.push_u64(res.witness_paths)
+    out.push_str(",\"witness\":{\"prefix\":")
+    std.json.push_str(mut out, res.prefix)
+    out.push_str(",\"pump\":")
+    std.json.push_str(mut out, res.pump)
+    out.push_str(",\"suffix\":")
+    std.json.push_str(mut out, res.suffix)
+    out.push_str(",\"example\":")
+    std.json.push_str(mut out, res.witness)
+    out.push_str("},\"equivalence\":{\"checked\":")
+    out.push_str(if res.compare_done { "true" } else { "false" })
+    out.push_str(",\"relation\":")
+    std.json.push_str(mut out, res.relation)
+    out.push_str(",\"diffAMinusB\":")
+    std.json.push_str(mut out, res.diff_a_minus_b)
+    out.push_str(",\"diffBMinusA\":")
+    std.json.push_str(mut out, res.diff_b_minus_a)
+    out.push_str("}}")
+}
+
+/// Convenience string wrapper returning ReDoS JSON report.
+pub fn analyze_json(input: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    analyze_bytes_into(std.bytes.of_str(input).view_of(), mut b)
+    b.to_str() ?? "{\"ok\":false,\"error\":\"utf8\"}"
+}

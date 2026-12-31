@@ -1,0 +1,657 @@
+namespace blood_doctor
+
+pub const VERSION: str = "0.1.0"
+pub const DEFAULT_TOOLCHAIN: str = "0.0.28"
+
+/// Named text file passed to `blood_doctor`.
+@derive(Show)
+pub struct FileEntry {
+    pub path: str,
+    pub content: str,
+}
+
+/// Hygiene or HOL Blood Scanner readiness finding.
+@derive(Show)
+pub struct DoctorFinding {
+    pub rule_id: str,
+    pub severity: str,
+    pub file: str,
+    pub message: str,
+}
+
+/// Complete workspace hygiene audit report.
+@derive(Show)
+pub struct DoctorResult {
+    pub ok: bool,
+    pub error: str,
+    pub score: u64,
+    pub expected_toolchain: str,
+    pub detected_toolchain: str,
+    pub hol_ready: bool,
+    pub findings: Vec<DoctorFinding>,
+}
+
+priv fn is_hex40(s: str) -> bool {
+    if s.len() != 40u64 {
+        return false
+    }
+    for i in 0u64..40u64 {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    let n = t.len()
+    if n >= 2u64 {
+        let f = t.byte(0u64)
+        let l = t.byte(n - 1u64)
+        if (f == 34u8 && l == 34u8) || (f == 39u8 && l == 39u8) {
+            return t[1u64..(n - 1u64)].clone()
+        }
+    }
+    t
+}
+
+priv fn extract_manifest_string(text: str, key: str) -> Option<str> {
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with(key) {
+            let after = t[key.len()..t.len()].trim()
+            if after.starts_with(":") {
+                let val = strip_quotes(after[1u64..after.len()].trim())
+                return .Some(val)
+            }
+        }
+    }
+    .None
+}
+
+priv fn strip_line_comment(line: str) -> str {
+    let in_str = false
+    let escaped = false
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n {
+        let ch = line.byte(i)
+        if escaped {
+            escaped = false
+            i += 1u64
+            continue
+        }
+        if in_str {
+            if ch == 92u8 {
+                escaped = true
+            } else if ch == 34u8 {
+                in_str = false
+            }
+        } else {
+            if ch == 34u8 {
+                in_str = true
+            } else if ch == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 47u8 {
+                return line[0u64..i].clone()
+            }
+        }
+        i += 1u64
+    }
+    line.clone()
+}
+
+priv fn strip_manifest_comments(content: str) -> str {
+    let lines = content.lines()
+    let b = std.bytes.Bytes.with_capacity(content.len())
+    for i in 0u64..lines.len() {
+        b.push_str(strip_line_comment(lines[i]))
+        b.push_byte(10u8)
+    }
+    b.to_str() ?? ""
+}
+
+priv fn check_manifest_text(
+    path: str,
+    content: str,
+    mut findings: Vec<DoctorFinding>,
+) {
+    let norm_path = path.replace("\\", "/")
+    let clean = strip_manifest_comments(content)
+    // DOC001: Missing `caps:` declaration
+    if !clean.contains("caps:") {
+        findings.push(DoctorFinding {
+            rule_id: "DOC001",
+            severity: "error",
+            file: path.clone(),
+            message: "Manifest omits explicit 'caps:' declaration (defaults to full host access locally)",
+        })
+    }
+    // DOC002: std.os.Libc bypass in manifest
+    if clean.contains("std.os.Libc") {
+        findings.push(DoctorFinding {
+            rule_id: "DOC002",
+            severity: "error",
+            file: path.clone(),
+            message: "Manifest references deprecated/unsafe std.os.Libc; migrate to std.sys.Stdio/Fs",
+        })
+    }
+    // DOC003: FFI declarations or wildcard symbol grants
+    if clean.contains("allow_ffi: true") {
+        findings.push(DoctorFinding {
+            rule_id: "DOC003",
+            severity: "warning",
+            file: path.clone(),
+            message: "Manifest grants allow_ffi: true; confirm C FFI dependency is explicitly audited and documented in SECURITY.md",
+        })
+    }
+    if clean.contains("\"*\"") && clean.contains("ffi:") {
+        findings.push(DoctorFinding {
+            rule_id: "DOC003",
+            severity: "warning",
+            file: path.clone(),
+            message: "Manifest uses wildcard \"*\" in ffi symbols; enumerate exact exported/imported symbol names",
+        })
+    }
+    // DOC008: Suggest property-testing dep verify on library packages
+    if norm_path.starts_with("pkg/") && !clean.contains("\"verify\"") {
+        findings.push(DoctorFinding {
+            rule_id: "DOC008",
+            severity: "note",
+            file: path.clone(),
+            message: "Library package omits test_deps 'verify' for property-based invariant checks",
+        })
+    }
+}
+
+/// Masks out single-line and triple-quoted string literals so static rule patterns inside strings
+/// do not self-trigger `DOC002` false positives.
+priv fn strip_string_literals_state(line: str, mut in_triple: bool) -> (str, bool) {
+    let b = std.bytes.Bytes.with_capacity(line.len())
+    let in_str = false
+    let in_raw = false
+    let escaped = false
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n {
+        if in_triple {
+            if i + 2u64 < n && line.byte(i) == 34u8 && line.byte(i + 1u64) == 34u8 && line.byte(i + 2u64) == 34u8 {
+                in_triple = false
+                b.push_str("\"\"\"")
+                i += 3u64
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        let ch = line.byte(i)
+        if escaped {
+            escaped = false
+            i += 1u64
+            continue
+        }
+        if in_str {
+            if !in_raw && ch == 92u8 {
+                escaped = true
+            } else if ch == 34u8 {
+                in_str = false
+                in_raw = false
+                b.push_byte(34u8)
+            }
+            i += 1u64
+        } else {
+            if ch == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 47u8 {
+                break
+            }
+            if i + 2u64 < n && ch == 34u8 && line.byte(i + 1u64) == 34u8 && line.byte(i + 2u64) == 34u8 {
+                in_triple = true
+                b.push_str("\"\"\"")
+                i += 3u64
+            } else if ch == 114u8 && i + 1u64 < n && line.byte(i + 1u64) == 34u8 {
+                in_str = true
+                in_raw = true
+                b.push_byte(34u8)
+                i += 2u64
+            } else if ch == 34u8 {
+                in_str = true
+                in_raw = false
+                b.push_byte(34u8)
+                i += 1u64
+            } else {
+                b.push_byte(ch)
+                i += 1u64
+            }
+        }
+    }
+    (b.to_str() ?? "", in_triple)
+}
+
+priv fn check_source_text(path: str, content: str, mut findings: Vec<DoctorFinding>) {
+    let lines = content.lines()
+    let in_triple = false
+    for i in 0u64..lines.len() {
+        let raw_ln = lines[i]
+        let (code, next_triple) = strip_string_literals_state(raw_ln, mut in_triple)
+        in_triple = next_triple
+        let trimmed = code.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if code.contains("std.os.Libc") || code.contains("std.os.print(") || code.contains("std.os.eprint(") || code.contains("std.os.exit(") {
+            findings.push(DoctorFinding {
+                rule_id: "DOC002",
+                severity: "error",
+                file: "$path:${i + 1u64}",
+                message: "Direct std.os.Libc/print/eprint/exit bypass detected; use std.sys.Stdio and return u8 from main()",
+            })
+        }
+    }
+}
+
+priv fn leading_ws(line: str) -> u64 {
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if b == 32u8 {
+            i += 1u64
+        } else if b == 9u8 {
+            i += 2u64
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+priv fn check_workflow_text(path: str, content: str, mut findings: Vec<DoctorFinding>) {
+    let lines = content.lines()
+    let in_run_block = false
+    let run_block_indent: u64 = 0u64
+    for i in 0u64..lines.len() {
+        let raw_ln = lines[i]
+        let no_cr = if raw_ln.ends_with("\r") { raw_ln[0u64..(raw_ln.len() - 1u64)] } else { raw_ln }
+        let ln = no_cr.trim()
+        if ln.is_empty() {
+            continue
+        }
+        let indent = leading_ws(no_cr)
+        if in_run_block {
+            if indent > run_block_indent {
+                continue
+            }
+            in_run_block = false
+        }
+        if ln.starts_with("#") {
+            continue
+        }
+        if ln.starts_with("run:") || ln.starts_with("- run:") {
+            let rafter = if ln.starts_with("- run:") { ln[6u64..ln.len()].trim() } else { ln[4u64..ln.len()].trim() }
+            if rafter.starts_with("|") || rafter.starts_with(">") {
+                in_run_block = true
+                run_block_indent = indent
+            }
+            continue
+        }
+        if ln.starts_with("uses:") || ln.starts_with("- uses:") {
+            let after = if ln.starts_with("- uses:") { ln[7u64..ln.len()] } else { ln[5u64..ln.len()] }
+            let val = try {
+                let ci = after.find("#")?
+                after[0u64..ci]
+            } catch {
+                NotFound { .. } => after
+            }
+            let clean = strip_quotes(val.trim())
+            if clean.starts_with("./") || clean.starts_with("docker://") {
+                continue
+            }
+            if !clean.contains("@") {
+                findings.push(DoctorFinding {
+                    rule_id: "DOC005",
+                    severity: "warning",
+                    file: "$path:${i + 1u64}",
+                    message: "Workflow action '$clean' is missing a pinned 40-character commit SHA",
+                })
+            } else {
+                let at_i = clean.find("@") catch { NotFound { .. } => 0u64 }
+                let ref_s = clean[(at_i + 1u64)..clean.len()].trim()
+                if !ref_s.contains(r"${{") && !is_hex40(ref_s) {
+                    findings.push(DoctorFinding {
+                        rule_id: "DOC005",
+                        severity: "warning",
+                        file: "$path:${i + 1u64}",
+                        message: "Workflow action '$clean' is not pinned to a full 40-character commit SHA",
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Audits a Blood workspace snapshot against capability, FFI, CI-pinning, and HOL Blood Scanner rules.
+pub fn audit_workspace(
+    workspace_text: str,
+    expected_toolchain: str,
+    packages: [FileEntry],
+    workflows: [FileEntry],
+    sources: [FileEntry],
+    files: [str],
+) -> DoctorResult {
+    let exp = if expected_toolchain.is_empty() { DEFAULT_TOOLCHAIN } else { expected_toolchain.clone() }
+    let findings: Vec<DoctorFinding> = []
+    let detected = ""
+
+    if !workspace_text.trim().is_empty() {
+        if extract_manifest_string(workspace_text, "toolchain") is .Some(tc) {
+            detected = tc.clone()
+            if tc != exp {
+                findings.push(DoctorFinding {
+                    rule_id: "DOC004",
+                    severity: "error",
+                    file: "workspace.blood",
+                    message: "Workspace toolchain '$tc' does not match expected '$exp'",
+                })
+            }
+        } else {
+            findings.push(DoctorFinding {
+                rule_id: "DOC004",
+                severity: "warning",
+                file: "workspace.blood",
+                message: "workspace.blood omits explicit toolchain pin (recommend toolchain: \"$exp\")",
+            })
+        }
+        if !workspace_text.contains("examples") {
+            findings.push(DoctorFinding {
+                rule_id: "DOC008",
+                severity: "note",
+                file: "workspace.blood",
+                message: "Consider isolating CLI/IO programs in an 'examples' workspace member",
+            })
+        }
+    }
+
+    for i in 0u64..packages.len() {
+        check_manifest_text(packages[i].path, packages[i].content, mut findings)
+    }
+    for i in 0u64..workflows.len() {
+        check_workflow_text(workflows[i].path, workflows[i].content, mut findings)
+    }
+    for i in 0u64..sources.len() {
+        check_source_text(sources[i].path, sources[i].content, mut findings)
+    }
+
+    // Repository file-list hygiene checks (HOL Blood Scanner rules)
+    if files.len() > 0u64 {
+        let has_scan_wf = false
+        let has_license = false
+        let has_security = false
+        for i in 0u64..files.len() {
+            let f = files[i]
+            let fl = std.text.ascii_lower_str(f.replace("\\", "/"))
+            if fl.ends_with(".wasm") {
+                findings.push(DoctorFinding {
+                    rule_id: "DOC006",
+                    severity: "error",
+                    file: f.clone(),
+                    message: "Committed .wasm binary detected; build WASM freshly in CI/Pages workflows instead",
+                })
+            }
+            if fl.contains(".blood-db/") || fl == ".blood-db" {
+                findings.push(DoctorFinding {
+                    rule_id: "DOC006",
+                    severity: "error",
+                    file: f.clone(),
+                    message: "Committed .blood-db/ store directory detected; add to .gitignore",
+                })
+            }
+            if fl.ends_with("blood-scan.yml") {
+                has_scan_wf = true
+            }
+            if fl == "license" || fl == "license.md" {
+                has_license = true
+            }
+            if fl == "security.md" {
+                has_security = true
+            }
+        }
+        if !has_scan_wf {
+            findings.push(DoctorFinding {
+                rule_id: "DOC007",
+                severity: "warning",
+                file: ".github/workflows/blood-scan.yml",
+                message: "Missing HOL Blood Scanner workflow (blood-scan.yml)",
+            })
+        }
+        if !has_license {
+            findings.push(DoctorFinding {
+                rule_id: "DOC007",
+                severity: "warning",
+                file: "LICENSE",
+                message: "Missing LICENSE file",
+            })
+        }
+        if !has_security {
+            findings.push(DoctorFinding {
+                rule_id: "DOC007",
+                severity: "warning",
+                file: "SECURITY.md",
+                message: "Missing SECURITY.md policy",
+            })
+        }
+    }
+
+    let penalty: u64 = 0u64
+    let err_count: u64 = 0u64
+    for i in 0u64..findings.len() {
+        let sv = findings[i].severity
+        if sv == "error" {
+            penalty += 20u64
+            err_count += 1u64
+        } else if sv == "warning" {
+            penalty += 8u64
+        } else {
+            penalty += 2u64
+        }
+    }
+    let score = if penalty >= 100u64 { 0u64 } else { 100u64 - penalty }
+    DoctorResult {
+        ok: true,
+        error: "",
+        score: score,
+        expected_toolchain: exp,
+        detected_toolchain: detected,
+        hol_ready: err_count == 0u64 && score >= 80u64,
+        findings: findings,
+    }
+}
+
+priv fn parse_file_list(mut arr: std.json.Cursor) -> Result<Vec<FileEntry>, str> {
+    let out: Vec<FileEntry> = []
+    let ok = try {
+        if arr.kind()? != .Array {
+            return .Err("expected array of {path, content} objects")
+        }
+        let done = false
+        while !done {
+            let eo = arr.next_elem()?
+            if eo is .Some(el_ro) {
+                let el = el_ro
+                let p = ""
+                let ct = ""
+                let fdone = false
+                while !fdone {
+                    let fo = el.next_field()?
+                    if fo is .Some(f) {
+                        let k = f.key_str()?
+                        if k == "path" || k == "file" {
+                            p = f.value.as_str()?
+                        } else if k == "content" || k == "text" {
+                            ct = f.value.as_str()?
+                        } else {
+                            let _sk = f.value
+_sk.skip_value()?
+                        }
+                    } else {
+                        fdone = true
+                    }
+                }
+                out.push(FileEntry { path: p, content: ct })
+            } else {
+                done = true
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok {
+        return .Err("malformed file entry array")
+    }
+    .Ok(out)
+}
+
+/// Audits JSON workspace snapshot (or raw `package.blood`/`workspace.blood` text) and writes JSON into `out`.
+pub fn audit_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
+    if input.len() == 0u64 {
+        out.push_str("{\"ok\":false,\"error\":\"empty input\"}")
+        return
+    }
+    let raw = std.text.from_utf8_slice(input) catch {
+        std.Malformed { .. } => {
+            out.push_str("{\"ok\":false,\"error\":\"input is not valid UTF-8\"}")
+            return
+        }
+    }
+    let trimmed = raw.trim()
+    let res = if trimmed.starts_with("{") {
+        let c = std.json.Cursor.new(input)
+        let ws = ""
+        let exp = DEFAULT_TOOLCHAIN
+        let pkgs: Vec<FileEntry> = []
+        let wfs: Vec<FileEntry> = []
+        let srcs: Vec<FileEntry> = []
+        let fls: Vec<str> = []
+        let err_msg = ""
+        let ok = try {
+            let done = false
+            while !done {
+                let fo = c.next_field()?
+                if fo is .Some(f) {
+                    let k = f.key_str()?
+                    if k == "workspace" {
+                        ws = f.value.as_str()?
+                    } else if k == "expectedToolchain" {
+                        exp = f.value.as_str()?
+                    } else if k == "packages" {
+                        let pv = f.value
+                        match parse_file_list(mut pv) {
+                            .Ok(v) => pkgs = v
+                            .Err(e) => err_msg = e.clone()
+                        }
+                    } else if k == "workflows" {
+                        let wv = f.value
+                        match parse_file_list(mut wv) {
+                            .Ok(v) => wfs = v
+                            .Err(e) => err_msg = e.clone()
+                        }
+                    } else if k == "sources" {
+                        let sv = f.value
+                        match parse_file_list(mut sv) {
+                            .Ok(v) => srcs = v
+                            .Err(e) => err_msg = e.clone()
+                        }
+                    } else if k == "files" {
+                        let arr = f.value
+                        if arr.kind()? != .Array {
+                            err_msg = "files must be an array"
+                        } else {
+                            let adone = false
+                            while !adone {
+                                let eo = arr.next_elem()?
+                                if eo is .Some(el) {
+                                    fls.push(el.as_str()?)
+                                } else {
+                                    adone = true
+                                }
+                            }
+                        }
+                    } else {
+                        let _sk = f.value
+_sk.skip_value()?
+                    }
+                } else {
+                    done = true
+                }
+            }
+            if !c.at_end() {
+                err_msg = "trailing tokens after JSON object"
+                false
+            } else {
+                err_msg.is_empty()
+            }
+        } catch {
+            std.json.Bad { .. } => {
+                err_msg = "malformed JSON workspace payload"
+                false
+            }
+        }
+        if !ok {
+            let final_err = if err_msg.is_empty() { "invalid JSON input" } else { err_msg.clone() }
+            DoctorResult {
+                ok: false, error: final_err,
+                score: 0u64, expected_toolchain: exp.clone(), detected_toolchain: "", hol_ready: false, findings: [],
+            }
+        } else {
+            audit_workspace(ws, exp, pkgs.view_of(), wfs.view_of(), srcs.view_of(), fls.view_of())
+        }
+    } else if trimmed.starts_with("Workspace") {
+        audit_workspace(raw, DEFAULT_TOOLCHAIN, [], [], [], [])
+    } else {
+        let one_pkg: Vec<FileEntry> = [FileEntry { path: "package.blood", content: raw }]
+        audit_workspace("", DEFAULT_TOOLCHAIN, one_pkg.view_of(), [], [], [])
+    }
+
+    if !res.ok {
+        out.push_str("{\"ok\":false,\"error\":")
+        std.json.push_str(mut out, res.error)
+        out.push_str("}")
+        return
+    }
+    out.push_str("{\"ok\":true,\"score\":")
+    out.push_u64(res.score)
+    out.push_str(",\"holReady\":")
+    out.push_str(if res.hol_ready { "true" } else { "false" })
+    out.push_str(",\"expectedToolchain\":")
+    std.json.push_str(mut out, res.expected_toolchain)
+    out.push_str(",\"detectedToolchain\":")
+    std.json.push_str(mut out, res.detected_toolchain)
+    out.push_str(",\"findingCount\":")
+    out.push_u64(res.findings.len())
+    out.push_str(",\"findings\":[")
+    for i in 0u64..res.findings.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        if res.findings.get_view(i)  is .Some(fd) {
+            out.push_str("{\"ruleId\":")
+            std.json.push_str(mut out, fd.rule_id)
+            out.push_str(",\"severity\":")
+            std.json.push_str(mut out, fd.severity)
+            out.push_str(",\"file\":")
+            std.json.push_str(mut out, fd.file)
+            out.push_str(",\"message\":")
+            std.json.push_str(mut out, fd.message)
+            out.push_str("}")
+        }
+    }
+    out.push_str("]}")
+}
+
+/// Convenience string wrapper returning hygiene audit JSON.
+pub fn audit_json(input: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    audit_bytes_into(std.bytes.of_str(input).view_of(), mut b)
+    b.to_str() ?? "{\"ok\":false,\"error\":\"utf8\"}"
+}

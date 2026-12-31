@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none';" />
+  <title>blood-dev-engines — Zero-Import WASM Studio</title>
+  <meta name="description" content="Interactive browser studio for six zero-capability Blood v0.0.28 developer engines compiled to a single 0-import WebAssembly module." />
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <img id="brand-logo" src="assets/logo-dark.svg" alt="blood-dev-engines" width="216" height="34" />
+      </div>
+      <div class="topbar-actions">
+        <span id="wasm-status" class="status-pill" aria-live="polite">Loading WASM</span>
+        <a class="nav-link" href="https://github.com/mehdifanai/blood-dev-engines" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <button id="theme-toggle" class="btn-ghost" type="button">Light mode</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section class="intro">
+      <h1>blood-dev-engines Studio</h1>
+      <p class="lead">Six zero-capability (<code>caps: []</code>) Blood <code>v0.0.28</code> engines compiled into a single freestanding <code>0</code>-import WebAssembly binary (<code>104.2 KiB</code> Brotli, <code>323,886 B</code> raw). Everything runs locally in your browser with zero network requests.</p>
+      <div class="metrics-row tabular" aria-label="Verified WASM metrics">
+        <span><strong>0</strong> host imports</span>
+        <span><strong>6</strong> engines</span>
+        <span><strong>104.2 KiB</strong> Brotli</span>
+        <span><strong>39 / 39</strong> tests green</span>
+        <span><strong>17 / 17</strong> WASM checks</span>
+      </div>
+    </section>
+
+    <nav class="tabs" role="tablist" aria-label="Developer engines">
+      <button class="tab active" id="tab-dagre" role="tab" type="button" aria-selected="true" aria-controls="engine-panel" data-engine="dagre">Dagre Layout</button>
+      <button class="tab" id="tab-gha" role="tab" type="button" aria-selected="false" aria-controls="engine-panel" tabindex="-1" data-engine="gha">GHA Security</button>
+      <button class="tab" id="tab-redos" role="tab" type="button" aria-selected="false" aria-controls="engine-panel" tabindex="-1" data-engine="redos">ReDoS Analyzer</button>
+      <button class="tab" id="tab-pubgrub" role="tab" type="button" aria-selected="false" aria-controls="engine-panel" tabindex="-1" data-engine="pubgrub">PubGrub Solver</button>
+      <button class="tab" id="tab-wasm_audit" role="tab" type="button" aria-selected="false" aria-controls="engine-panel" tabindex="-1" data-engine="wasm_audit">WASM Audit</button>
+      <button class="tab" id="tab-doctor" role="tab" type="button" aria-selected="false" aria-controls="engine-panel" tabindex="-1" data-engine="doctor">Blood Doctor</button>
+    </nav>
+
+    <section id="engine-panel" class="workspace" role="tabpanel" aria-labelledby="tab-dagre">
+      <div class="workspace-head">
+        <div>
+          <h2 id="engine-title">Sugiyama Hierarchical DAG Layout</h2>
+          <p id="engine-desc" class="muted">DFS cycle breaking, longest-path layering with dummy vertices, 8-sweep barycenter crossing minimization, overlap-free coordinates, and XML-escaped SVG output.</p>
+        </div>
+        <div class="preset-bar" id="preset-bar" aria-label="Presets"></div>
+      </div>
+
+      <div id="drop-zone" class="drop-zone" hidden>
+        <p>Drop a local <code>.wasm</code> binary here to audit offline, or select a file:</p>
+        <div class="drop-actions">
+          <input id="wasm-file-input" type="file" accept=".wasm,application/wasm" aria-label="Choose .wasm file" />
+          <button id="self-audit-btn" class="btn-secondary" type="button">Self-Audit Studio WASM</button>
+        </div>
+      </div>
+
+      <div class="split-pane">
+        <div class="pane">
+          <div class="pane-head">
+            <label for="input-area" class="pane-label">Input</label>
+            <span id="input-meta" class="muted mono tabular">0 B</span>
+          </div>
+          <textarea id="input-area" spellcheck="false" autocomplete="off" aria-describedby="engine-desc"></textarea>
+          <div class="pane-actions">
+            <button id="run-btn" class="btn-primary" type="button">Run Engine</button>
+            <button id="clear-btn" class="btn-ghost" type="button">Clear</button>
+            <span id="run-timing" class="muted mono tabular" aria-live="polite"></span>
+          </div>
+        </div>
+
+        <div class="pane">
+          <div class="pane-head">
+            <span class="pane-label">Output</span>
+            <div class="pane-tools">
+              <span id="result-badge" class="status-pill" aria-live="polite">Ready</span>
+              <button id="copy-btn" class="btn-ghost" type="button">Copy JSON</button>
+            </div>
+          </div>
+          <div id="svg-preview" class="svg-preview" role="img" hidden aria-label="Rendered DAG diagram"></div>
+          <pre id="output-area" class="output mono" tabindex="0">Select a preset or click Run Engine.</pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="bench-section" aria-labelledby="bench-heading">
+      <h2 id="bench-heading">Measured WASM Performance</h2>
+      <p class="muted">Local medians on Windows x64 (Blood <code>0.0.28</code>, Node.js <code>v24.24.0</code>, <code>--opt z --lto full</code>, <code>500</code> iterations / <code>200</code> for ReDoS &amp; PubGrub).</p>
+      <div class="table-wrap">
+        <table class="ledger-table tabular">
+          <thead>
+            <tr>
+              <th>Export</th>
+              <th>Workload</th>
+              <th class="num">Median</th>
+              <th class="num">Throughput</th>
+              <th class="num">CLI Spawn</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code>wasm_audit_module</code></td><td>Header, sections, imports &amp; bloat</td><td class="num">1.6 µs</td><td class="num">625,000 ops/s</td><td class="num">5.41 ms</td></tr>
+            <tr><td><code>doctor_audit</code></td><td>Workspace &amp; HOL hygiene rules</td><td class="num">6.7 µs</td><td class="num">149,254 ops/s</td><td class="num">5.44 ms</td></tr>
+            <tr><td><code>gha_audit</code></td><td>YAML workflow to SARIF 2.1.0</td><td class="num">11.6 µs</td><td class="num">86,207 ops/s</td><td class="num">5.17 ms</td></tr>
+            <tr><td><code>dagre_layout</code></td><td>Cycle break, dummies, barycenter &amp; SVG</td><td class="num">26.2 µs</td><td class="num">38,168 ops/s</td><td class="num">5.11 ms</td></tr>
+            <tr><td><code>redos_analyze</code></td><td>NFA EDA product graph + witness count</td><td class="num">29.9 µs</td><td class="num">33,445 ops/s</td><td class="num">5.03 ms</td></tr>
+            <tr><td><code>pubgrub_solve</code></td><td>SemVer CDCL + post-solve proof</td><td class="num">109.7 µs</td><td class="num">9,116 ops/s</td><td class="num">5.15 ms</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <p>MIT License · Blood <code>v0.0.28</code> pre-alpha · All presets use synthetic inputs. Built freshly from source in CI and GitHub Pages (zero committed <code>.wasm</code> binaries).</p>
+    </footer>
+  </main>
+
+  <script src="app.js" type="module"></script>
+</body>
+</html>

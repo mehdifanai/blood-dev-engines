@@ -1,0 +1,1170 @@
+namespace blood_dagre
+
+pub const VERSION: str = "0.1.0"
+
+/// Layout flow direction.
+@derive(Copy, Show, Eq)
+pub enum Direction {
+    TB,
+    LR,
+}
+
+/// 2D coordinate point in layout space.
+@derive(Copy, Show)
+pub struct Point {
+    pub x: i64,
+    pub y: i64,
+}
+
+/// Input node specification.
+@derive(Show)
+pub struct NodeInput {
+    pub id: str,
+    pub label: str,
+    pub width: i64,
+    pub height: i64,
+}
+
+/// Input directed edge specification.
+@derive(Show)
+pub struct EdgeInput {
+    pub from: str,
+    pub to: str,
+    pub label: str,
+}
+
+/// Layout configuration parameters.
+@derive(Copy, Show)
+pub struct LayoutOptions {
+    pub direction: Direction,
+    pub node_sep: i64,
+    pub rank_sep: i64,
+    pub padding: i64,
+}
+
+/// Positioned node produced by the Sugiyama layout engine.
+@derive(Show)
+pub struct LayoutNode {
+    pub id: str,
+    pub label: str,
+    pub layer: u64,
+    pub order: u64,
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+}
+
+/// Routed directed edge produced by the Sugiyama layout engine.
+@derive(Show)
+pub struct LayoutEdge {
+    pub from: str,
+    pub to: str,
+    pub label: str,
+    pub reversed: bool,
+    pub points: Vec<Point>,
+}
+
+/// Complete layout output including coordinates, diagnostics, and pure SVG.
+@derive(Show)
+pub struct LayoutResult {
+    pub ok: bool,
+    pub error: str,
+    pub direction: str,
+    pub width: i64,
+    pub height: i64,
+    pub layer_count: u64,
+    pub dummy_count: u64,
+    pub crossings: u64,
+    pub reversed_count: u64,
+    pub nodes: Vec<LayoutNode>,
+    pub edges: Vec<LayoutEdge>,
+    pub svg: str,
+}
+
+/// Internal vertex representing either an original node or a dummy rank-spanning node.
+struct WorkVertex {
+    pub is_dummy: bool,
+    pub orig_idx: u64,
+    pub layer: u64,
+    pub order: u64,
+    pub width: i64,
+    pub height: i64,
+    pub main_pos: i64,
+    pub cross_pos: i64,
+}
+
+/// Internal 1-rank edge connecting vertices on adjacent layers.
+struct WorkEdge {
+    pub src: u64,
+    pub dst: u64,
+}
+
+/// Internal mapping from an original edge to its chain of dummy vertices.
+struct EdgeChain {
+    pub orig_from: u64,
+    pub orig_to: u64,
+    pub label: str,
+    pub reversed: bool,
+    pub self_loop: bool,
+    pub chain: Vec<u64>,
+}
+
+priv fn default_options() -> LayoutOptions {
+    LayoutOptions {
+        direction: .TB,
+        node_sep: 36i64,
+        rank_sep: 56i64,
+        padding: 36i64,
+    }
+}
+
+priv fn error_result(msg: str) -> LayoutResult {
+    LayoutResult {
+        ok: false,
+        error: msg.clone(),
+        direction: "TB",
+        width: 0i64,
+        height: 0i64,
+        layer_count: 0u64,
+        dummy_count: 0u64,
+        crossings: 0u64,
+        reversed_count: 0u64,
+        nodes: [],
+        edges: [],
+        svg: "",
+    }
+}
+
+priv fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 39u8 {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+priv fn parse_graph_json(input: [u8]) -> Result<(LayoutOptions, Vec<NodeInput>, Vec<EdgeInput>), str> {
+    if input.len() == 0u64 {
+        return .Err("empty input")
+    }
+    let c = std.json.Cursor.new(input)
+    let opts = default_options()
+    let nodes: Vec<NodeInput> = []
+    let edges: Vec<EdgeInput> = []
+    let node_ids: Map<str, u64> = Map.new()
+
+    let root = c
+    let parse_ok = try {
+        let kind = root.kind()?
+        if kind != .Object {
+            return .Err("root JSON value must be an object")
+        }
+        let scan = root
+        let done = false
+        while !done {
+            let f_opt = scan.next_field()?
+            if f_opt is .Some(f) {
+                let key = f.key_str()?
+                if key == "direction" {
+                    let d = f.value.as_str()?
+                    if d == "LR" || d == "lr" {
+                        opts.direction = .LR
+                    } else if d == "TB" || d == "tb" {
+                        opts.direction = .TB
+                    } else {
+                        return .Err("direction must be TB or LR")
+                    }
+                } else if key == "nodeSep" {
+                    let v = f.value.as_i64()?
+                    if v >= 4i64 && v <= 400i64 {
+                        opts.node_sep = v
+                    }
+                } else if key == "rankSep" {
+                    let v = f.value.as_i64()?
+                    if v >= 8i64 && v <= 400i64 {
+                        opts.rank_sep = v
+                    }
+                } else if key == "padding" {
+                    let v = f.value.as_i64()?
+                    if v >= 0i64 && v <= 200i64 {
+                        opts.padding = v
+                    }
+                } else if key == "nodes" {
+                    let arr = f.value
+                    if arr.kind()? != .Array {
+                        return .Err("nodes must be an array")
+                    }
+                    let adone = false
+                    while !adone {
+                        let e_opt = arr.next_elem()?
+                        if e_opt is .Some(el) {
+                            if el.kind()? != .Object {
+                                return .Err("each node must be an object")
+                            }
+                            let id = ""
+                            let label = ""
+                            let w: i64 = 128i64
+                            let h: i64 = 44i64
+                            let nscan = el
+                            let ndone = false
+                            while !ndone {
+                                let nf_opt = nscan.next_field()?
+                                if nf_opt is .Some(nf) {
+                                    let nk = nf.key_str()?
+                                    if nk == "id" {
+                                        id = nf.value.as_str()?
+                                    } else if nk == "label" {
+                                        label = nf.value.as_str()?
+                                    } else if nk == "width" {
+                                        let wv = nf.value.as_i64()?
+                                        if wv >= 20i64 && wv <= 800i64 {
+                                            w = wv
+                                        }
+                                    } else if nk == "height" {
+                                        let hv = nf.value.as_i64()?
+                                        if hv >= 16i64 && hv <= 400i64 {
+                                            h = hv
+                                        }
+                                    } else {
+                                        let _sk = nf.value
+_sk.skip_value()?
+                                    }
+                                } else {
+                                    ndone = true
+                                }
+                            }
+                            if id.is_empty() {
+                                return .Err("node id must be non-empty")
+                            }
+                            if !node_ids.contains(id) {
+                                let lbl = if label.is_empty() { id.clone() } else { label }
+                                node_ids.insert(id.clone(), nodes.len())
+                                nodes.push(NodeInput { id: id, label: lbl, width: w, height: h })
+                            }
+                        } else {
+                            adone = true
+                        }
+                    }
+                } else if key == "edges" {
+                    let arr = f.value
+                    if arr.kind()? != .Array {
+                        return .Err("edges must be an array")
+                    }
+                    let edone = false
+                    while !edone {
+                        let e_opt = arr.next_elem()?
+                        if e_opt is .Some(el) {
+                            if el.kind()? != .Object {
+                                return .Err("each edge must be an object")
+                            }
+                            let from = ""
+                            let to = ""
+                            let label = ""
+                            let escan = el
+                            let fdone = false
+                            while !fdone {
+                                let ef_opt = escan.next_field()?
+                                if ef_opt is .Some(ef) {
+                                    let ek = ef.key_str()?
+                                    if ek == "from" || ek == "source" {
+                                        from = ef.value.as_str()?
+                                    } else if ek == "to" || ek == "target" {
+                                        to = ef.value.as_str()?
+                                    } else if ek == "label" {
+                                        label = ef.value.as_str()?
+                                    } else {
+                                        let _sk = ef.value
+_sk.skip_value()?
+                                    }
+                                } else {
+                                    fdone = true
+                                }
+                            }
+                            if from.is_empty() || to.is_empty() {
+                                return .Err("edge from/to must be non-empty")
+                            }
+                            edges.push(EdgeInput { from: from, to: to, label: label })
+                        } else {
+                            edone = true
+                        }
+                    }
+                } else {
+                    let _sk = f.value
+_sk.skip_value()?
+                }
+            } else {
+                done = true
+            }
+        }
+        if !scan.at_end() {
+            return .Err("trailing tokens after JSON object")
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !parse_ok {
+        return .Err("malformed JSON graph payload")
+    }
+    // Validate edge references exist
+    for i in 0u64..edges.len() {
+        let ev = edges.get_view(i)
+        if ev is .Some(e) {
+            if !node_ids.contains(e.from) {
+                return .Err("edge references unknown source node")
+            }
+            if !node_ids.contains(e.to) {
+                return .Err("edge references unknown target node")
+            }
+        }
+    }
+    .Ok((opts, nodes, edges))
+}
+
+/// DFS cycle-breaking pass: reverses back-edges so the working graph is a DAG.
+priv fn dfs_break_cycles(
+    u: u64,
+    adj_dst: [Vec<u64>],
+    adj_eidx: [Vec<u64>],
+    mut color: [u8],
+    mut is_rev: [bool],
+) {
+    color[u] = 1u8
+    let dlist = adj_dst[u].view_of()
+    let elist = adj_eidx[u].view_of()
+    for k in 0u64..dlist.len() {
+        let v = dlist[k]
+        let eidx = elist[k]
+        if color[v] == 1u8 {
+            is_rev[eidx] = true
+        } else if color[v] == 0u8 {
+            dfs_break_cycles(v, adj_dst, adj_eidx, mut color, mut is_rev)
+        }
+    }
+    color[u] = 2u8
+}
+
+/// Counts edge crossings between two consecutive ordered layers `top_layer` and `bot_layer`.
+priv fn count_layer_crossings(
+    top_layer: [u64],
+    bot_layer: [u64],
+    out_edges: [Vec<u64>],
+    order_of: [u64],
+) -> u64 {
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0u64..top_layer.len() {
+        let u = top_layer[i]
+        let nbrs = out_edges[u].view_of()
+        for j in 0u64..nbrs.len() {
+            let v = nbrs[j]
+            pairs.push((order_of[u], order_of[v]))
+        }
+    }
+    // Silence unused warning logically by checking bot_layer bounds
+    let _bot_len = bot_layer.len()
+    let crossings: u64 = 0u64
+    let m = pairs.len()
+    for a in 0u64..m {
+        let (ua, va) = pairs[a]
+        for b in (a + 1u64)..m {
+            let (ub, vb) = pairs[b]
+            if (ua < ub && va > vb) || (ua > ub && va < vb) {
+                crossings += 1u64
+            }
+        }
+    }
+    crossings
+}
+
+priv fn total_crossings(
+    layers: [Vec<u64>],
+    out_edges: [Vec<u64>],
+    order_of: [u64],
+) -> u64 {
+    let total: u64 = 0u64
+    if layers.len() < 2u64 {
+        return 0u64
+    }
+    for r in 0u64..(layers.len() - 1u64) {
+        total += count_layer_crossings(layers[r].view_of(), layers[r + 1u64].view_of(), out_edges, order_of)
+    }
+    total
+}
+
+/// Stable insertion sort of a layer using precomputed scaled barycenter scores (x1000).
+priv fn sort_layer_by_score(mut layer: [u64], mut scores: [i64]) {
+    let n = layer.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key_v = layer[i]
+        let key_s = scores[i]
+        let j: u64 = i
+        while j > 0u64 && scores[j - 1u64] > key_s {
+            layer[j] = layer[j - 1u64]
+            scores[j] = scores[j - 1u64]
+            j -= 1u64
+        }
+        layer[j] = key_v
+        scores[j] = key_s
+        i += 1u64
+    }
+}
+
+priv fn sync_order_of(layers: [Vec<u64>], mut order_of: [u64]) {
+    for r in 0u64..layers.len() {
+        let lv = layers[r].view_of()
+        for pos in 0u64..lv.len() {
+            order_of[lv[pos]] = pos
+        }
+    }
+}
+
+/// Computes complete Sugiyama layout directly from typed inputs.
+pub fn layout_graph(opts: LayoutOptions, nodes: [NodeInput], edges: [EdgeInput]) -> LayoutResult {
+    let n = nodes.len()
+    let dir_str = match opts.direction {
+        .TB => "TB"
+        .LR => "LR"
+    }
+    if n == 0u64 {
+        let empty_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 80 80\" width=\"80\" height=\"80\"></svg>"
+        return LayoutResult {
+            ok: true,
+            error: "",
+            direction: dir_str,
+            width: 80i64,
+            height: 80i64,
+            layer_count: 0u64,
+            dummy_count: 0u64,
+            crossings: 0u64,
+            reversed_count: 0u64,
+            nodes: [],
+            edges: [],
+            svg: empty_svg,
+        }
+    }
+
+    let id_map: Map<str, u64> = Map.new()
+    for i in 0u64..n {
+        let ni = nodes[i]
+        id_map.insert(ni.id.clone(), i)
+    }
+
+    // Build initial adjacency for cycle breaking (excluding self-loops)
+    let adj_dst: Vec<Vec<u64>> = []
+    let adj_eidx: Vec<Vec<u64>> = []
+    let indeg_init: Vec<u64> = Vec.filled(n, 0u64)
+    for _i in 0u64..n {
+        adj_dst.push([])
+        adj_eidx.push([])
+    }
+    let e_src: Vec<u64> = []
+    let e_dst: Vec<u64> = []
+    let e_self: Vec<bool> = []
+    let is_rev: Vec<bool> = []
+    for ei in 0u64..edges.len() {
+        let e = edges[ei]
+        let su = id_map.lookup(e.from) ?? 0u64
+        let dv = id_map.lookup(e.to) ?? 0u64
+        e_src.push(su)
+        e_dst.push(dv)
+        if su == dv {
+            e_self.push(true)
+            is_rev.push(false)
+        } else {
+            e_self.push(false)
+            is_rev.push(false)
+            adj_dst[su].push(dv)
+            adj_eidx[su].push(ei)
+            indeg_init[dv] += 1u64
+        }
+    }
+
+    // Start DFS from zero-indegree sources first to minimize unnecessary reversals
+    let color: Vec<u8> = Vec.filled(n, 0u8)
+    for i in 0u64..n {
+        if indeg_init[i] == 0u64 && color[i] == 0u8 {
+            dfs_break_cycles(i, adj_dst.view_of(), adj_eidx.view_of(), mut color.items.slice_mut(0u64, n), mut is_rev.items.slice_mut(0u64, is_rev.len()))
+        }
+    }
+    for i in 0u64..n {
+        if color[i] == 0u8 {
+            dfs_break_cycles(i, adj_dst.view_of(), adj_eidx.view_of(), mut color.items.slice_mut(0u64, n), mut is_rev.items.slice_mut(0u64, is_rev.len()))
+        }
+    }
+
+    // Build DAG adjacency after flipping back-edges
+    let dag_out: Vec<Vec<u64>> = []
+    let dag_in_cnt: Vec<u64> = Vec.filled(n, 0u64)
+    for _i in 0u64..n {
+        dag_out.push([])
+    }
+    let reversed_count: u64 = 0u64
+    for ei in 0u64..edges.len() {
+        if e_self[ei] {
+            continue
+        }
+        let u = if is_rev[ei] { e_dst[ei] } else { e_src[ei] }
+        let v = if is_rev[ei] { e_src[ei] } else { e_dst[ei] }
+        if is_rev[ei] {
+            reversed_count += 1u64
+        }
+        dag_out[u].push(v)
+        dag_in_cnt[v] += 1u64
+    }
+
+    // Kahn topological sort + longest-path layering
+    let rank: Vec<u64> = Vec.filled(n, 0u64)
+    let queue: Vec<u64> = []
+    for i in 0u64..n {
+        if dag_in_cnt[i] == 0u64 {
+            queue.push(i)
+        }
+    }
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1u64
+        let nbrs = dag_out[u].view_of()
+        for j in 0u64..nbrs.len() {
+            let v = nbrs[j]
+            if rank[u] + 1u64 > rank[v] {
+                rank[v] = rank[u] + 1u64
+            }
+            dag_in_cnt[v] -= 1u64
+            if dag_in_cnt[v] == 0u64 {
+                queue.push(v)
+            }
+        }
+    }
+
+    let max_rank: u64 = 0u64
+    for i in 0u64..n {
+        if rank[i] > max_rank {
+            max_rank = rank[i]
+        }
+    }
+    let layer_count = max_rank + 1u64
+
+    // Create working vertices (original nodes first, then dummy vertices)
+    let verts: Vec<WorkVertex> = []
+    for i in 0u64..n {
+        let ni = nodes[i]
+        let w = ni.width
+        let h = ni.height
+        verts.push(WorkVertex {
+            is_dummy: false,
+            orig_idx: i,
+            layer: rank[i],
+            order: 0u64,
+            width: w,
+            height: h,
+            main_pos: 0i64,
+            cross_pos: 0i64,
+        })
+    }
+
+    let dummy_count: u64 = 0u64
+    let chains: Vec<EdgeChain> = []
+    let work_edges: Vec<WorkEdge> = []
+
+    for ei in 0u64..edges.len() {
+        let lbl = edges[ei].label.clone()
+        if e_self[ei] {
+            chains.push(EdgeChain {
+                orig_from: e_src[ei],
+                orig_to: e_dst[ei],
+                label: lbl,
+                reversed: false,
+                self_loop: true,
+                chain: [e_src[ei]],
+            })
+            continue
+        }
+        let rev = is_rev[ei]
+        let u = if rev { e_dst[ei] } else { e_src[ei] }
+        let v = if rev { e_src[ei] } else { e_dst[ei] }
+        let ru = rank[u]
+        let rv = rank[v]
+        let ch: Vec<u64> = [u]
+        let prev = u
+        if rv > ru + 1u64 {
+            let r = ru + 1u64
+            while r < rv {
+                let d_idx = verts.len()
+                verts.push(WorkVertex {
+                    is_dummy: true,
+                    orig_idx: 0u64,
+                    layer: r,
+                    order: 0u64,
+                    width: 8i64,
+                    height: 8i64,
+                    main_pos: 0i64,
+                    cross_pos: 0i64,
+                })
+                work_edges.push(WorkEdge { src: prev, dst: d_idx })
+                ch.push(d_idx)
+                prev = d_idx
+                dummy_count += 1u64
+                r += 1u64
+            }
+        }
+        work_edges.push(WorkEdge { src: prev, dst: v })
+        ch.push(v)
+        chains.push(EdgeChain {
+            orig_from: e_src[ei],
+            orig_to: e_dst[ei],
+            label: lbl,
+            reversed: rev,
+            self_loop: false,
+            chain: ch,
+        })
+    }
+
+    let vn = verts.len()
+    let out_adj: Vec<Vec<u64>> = []
+    let in_adj: Vec<Vec<u64>> = []
+    for _i in 0u64..vn {
+        out_adj.push([])
+        in_adj.push([])
+    }
+    for i in 0u64..work_edges.len() {
+        let we = work_edges[i]
+        out_adj[we.src].push(we.dst)
+        in_adj[we.dst].push(we.src)
+    }
+
+    // Group vertices into layers
+    let layers: Vec<Vec<u64>> = []
+    for _r in 0u64..layer_count {
+        layers.push([])
+    }
+    for i in 0u64..vn {
+        layers[verts[i].layer].push(i)
+    }
+    let order_of: Vec<u64> = Vec.filled(vn, 0u64)
+    sync_order_of(layers.view_of(), mut order_of.items.slice_mut(0u64, vn))
+
+    // Track best ordering found across multi-sweep barycenter passes
+    let best_cross = total_crossings(layers.view_of(), out_adj.view_of(), order_of.view_of())
+    let best_layers: Vec<Vec<u64>> = []
+    for r in 0u64..layer_count {
+        best_layers.push(layers[r].slice(0u64, layers[r].len()))
+    }
+
+    let sweeps: u64 = 0u64
+    while sweeps < 8u64 && best_cross > 0u64 && layer_count > 1u64 {
+        if (sweeps % 2u64) == 0u64 {
+            // Downward sweep: order by predecessors
+            for r in 1u64..layer_count {
+                let len_r = layers[r].len()
+                let scores: Vec<i64> = []
+                for pos in 0u64..len_r {
+                    let v = layers[r][pos]
+                    let preds = in_adj[v].view_of()
+                    if preds.len() == 0u64 {
+                        scores.push((pos * 1000u64).to_i64())
+                    } else {
+                        let sum: u64 = 0u64
+                        for k in 0u64..preds.len() {
+                            sum += order_of[preds[k]] * 1000u64
+                        }
+                        scores.push((sum / preds.len()).to_i64())
+                    }
+                }
+                sort_layer_by_score(mut layers[r].items.slice_mut(0u64, len_r), mut scores.items.slice_mut(0u64, len_r))
+                for pos in 0u64..len_r {
+                    order_of[layers[r][pos]] = pos
+                }
+            }
+        } else {
+            // Upward sweep: order by successors
+            let r = layer_count - 1u64
+            while r > 0u64 {
+                r -= 1u64
+                let len_r = layers[r].len()
+                let scores: Vec<i64> = []
+                for pos in 0u64..len_r {
+                    let v = layers[r][pos]
+                    let succs = out_adj[v].view_of()
+                    if succs.len() == 0u64 {
+                        scores.push((pos * 1000u64).to_i64())
+                    } else {
+                        let sum: u64 = 0u64
+                        for k in 0u64..succs.len() {
+                            sum += order_of[succs[k]] * 1000u64
+                        }
+                        scores.push((sum / succs.len()).to_i64())
+                    }
+                }
+                sort_layer_by_score(mut layers[r].items.slice_mut(0u64, len_r), mut scores.items.slice_mut(0u64, len_r))
+                for pos in 0u64..len_r {
+                    order_of[layers[r][pos]] = pos
+                }
+            }
+        }
+        let cur_cross = total_crossings(layers.view_of(), out_adj.view_of(), order_of.view_of())
+        if cur_cross < best_cross {
+            best_cross = cur_cross
+            best_layers.clear()
+            for r in 0u64..layer_count {
+                best_layers.push(layers[r].slice(0u64, layers[r].len()))
+            }
+        }
+        sweeps += 1u64
+    }
+
+    // Apply best layer ordering
+    for r in 0u64..layer_count {
+        let lv = best_layers[r].view_of()
+        for pos in 0u64..lv.len() {
+            verts[lv[pos]].order = pos
+        }
+    }
+
+    // Overlap-free coordinate assignment
+    let is_lr = opts.direction == .LR
+    let layer_span: Vec<i64> = Vec.filled(layer_count, 0i64)
+    let max_cross_span: i64 = 0i64
+    for r in 0u64..layer_count {
+        let lv = best_layers[r].view_of()
+        let total_cross: i64 = 0i64
+        let max_main: i64 = 8i64
+        for pos in 0u64..lv.len() {
+            let v = verts[lv[pos]]
+            let cross_dim = if is_lr { v.height } else { v.width }
+            let main_dim = if is_lr { v.width } else { v.height }
+            if main_dim > max_main {
+                max_main = main_dim
+            }
+            if pos > 0u64 {
+                total_cross += opts.node_sep
+            }
+            total_cross += cross_dim
+        }
+        layer_span[r] = total_cross
+        if total_cross > max_cross_span {
+            max_cross_span = total_cross
+        }
+    }
+
+    let cur_main: i64 = opts.padding
+    let extra_right: i64 = 0i64
+    for r in 0u64..layer_count {
+        let lv = best_layers[r].view_of()
+        let max_main: i64 = 8i64
+        for pos in 0u64..lv.len() {
+            let v = verts[lv[pos]]
+            let main_dim = if is_lr { v.width } else { v.height }
+            if main_dim > max_main {
+                max_main = main_dim
+            }
+        }
+        let cur_cross: i64 = opts.padding + (max_cross_span - layer_span[r]) / 2i64
+        for pos in 0u64..lv.len() {
+            let vi = lv[pos]
+            let v = verts[vi]
+            let main_dim = if is_lr { v.width } else { v.height }
+            let cross_dim = if is_lr { v.height } else { v.width }
+            verts[vi].main_pos = cur_main + (max_main - main_dim) / 2i64
+            verts[vi].cross_pos = cur_cross
+            cur_cross += cross_dim + opts.node_sep
+        }
+        cur_main += max_main
+        if r + 1u64 < layer_count {
+            cur_main += opts.rank_sep
+        }
+    }
+
+    // Reserve extra room for any self-loops
+    for ei in 0u64..chains.len() {
+        if chains[ei].self_loop {
+            extra_right = 36i64
+        }
+    }
+
+    let total_w = if is_lr { cur_main + opts.padding + extra_right } else { max_cross_span + opts.padding * 2i64 + extra_right }
+    let total_h = if is_lr { max_cross_span + opts.padding * 2i64 } else { cur_main + opts.padding }
+
+    // Materialize LayoutNode list in original node order
+    let out_nodes: Vec<LayoutNode> = []
+    for i in 0u64..n {
+        let v = verts[i]
+        let nid = nodes[i].id.clone()
+        let nlbl = nodes[i].label.clone()
+        let nx = if is_lr { v.main_pos } else { v.cross_pos }
+        let ny = if is_lr { v.cross_pos } else { v.main_pos }
+        out_nodes.push(LayoutNode {
+            id: nid,
+            label: nlbl,
+            layer: v.layer,
+            order: v.order,
+            x: nx,
+            y: ny,
+            width: v.width,
+            height: v.height,
+        })
+    }
+
+    // Materialize routed edges
+    let out_edges: Vec<LayoutEdge> = []
+    for ei in 0u64..chains.len() {
+        let ec = chains[ei].clone()
+        let fid = nodes[ec.orig_from].id.clone()
+        let tid = nodes[ec.orig_to].id.clone()
+        let pts: Vec<Point> = []
+        if ec.self_loop {
+            let vn_src = out_nodes[ec.orig_from]
+            let x1 = vn_src.x + vn_src.width
+            let y1 = vn_src.y + vn_src.height / 3i64
+            let y2 = vn_src.y + (vn_src.height * 2i64) / 3i64
+            let lx = x1 + 26i64
+            pts.push(Point { x: x1, y: y1 })
+            pts.push(Point { x: lx, y: y1 })
+            pts.push(Point { x: lx, y: y2 })
+            pts.push(Point { x: x1, y: y2 })
+        } else {
+            let clen = ec.chain.len()
+            // Build chain in DAG order first
+            let dag_pts: Vec<Point> = []
+            for k in 0u64..clen {
+                let vi = ec.chain[k]
+                let v = verts[vi]
+                if is_lr {
+                    let cy = v.cross_pos + v.height / 2i64
+                    if k == 0u64 {
+                        dag_pts.push(Point { x: v.main_pos + v.width, y: cy })
+                    } else if k + 1u64 == clen {
+                        dag_pts.push(Point { x: v.main_pos, y: cy })
+                    } else {
+                        dag_pts.push(Point { x: v.main_pos + v.width / 2i64, y: cy })
+                    }
+                } else {
+                    let cx = v.cross_pos + v.width / 2i64
+                    if k == 0u64 {
+                        dag_pts.push(Point { x: cx, y: v.main_pos + v.height })
+                    } else if k + 1u64 == clen {
+                        dag_pts.push(Point { x: cx, y: v.main_pos })
+                    } else {
+                        dag_pts.push(Point { x: cx, y: v.main_pos + v.height / 2i64 })
+                    }
+                }
+            }
+            // Insert orthogonal mid-bend when jumping directly between 2 layers with horizontal/vertical offset
+            if clen == 2u64 {
+                let p0 = dag_pts[0u64]
+                let p1 = dag_pts[1u64]
+                if !is_lr && p0.x != p1.x {
+                    let mid_y = (p0.y + p1.y) / 2i64
+                    pts.push(p0)
+                    pts.push(Point { x: p0.x, y: mid_y })
+                    pts.push(Point { x: p1.x, y: mid_y })
+                    pts.push(p1)
+                } else if is_lr && p0.y != p1.y {
+                    let mid_x = (p0.x + p1.x) / 2i64
+                    pts.push(p0)
+                    pts.push(Point { x: mid_x, y: p0.y })
+                    pts.push(Point { x: mid_x, y: p1.y })
+                    pts.push(p1)
+                } else {
+                    pts.push(p0)
+                    pts.push(p1)
+                }
+            } else {
+                for k in 0u64..dag_pts.len() {
+                    pts.push(dag_pts[k])
+                }
+            }
+            if ec.reversed {
+                let rev_pts: Vec<Point> = []
+                let k = pts.len()
+                while k > 0u64 {
+                    k -= 1u64
+                    rev_pts.push(pts[k])
+                }
+                pts = rev_pts
+            }
+        }
+        out_edges.push(LayoutEdge {
+            from: fid,
+            to: tid,
+            label: ec.label,
+            reversed: ec.reversed,
+            points: pts,
+        })
+    }
+
+    let svg = render_svg(total_w, total_h, out_nodes.view_of(), out_edges.view_of())
+    LayoutResult {
+        ok: true,
+        error: "",
+        direction: dir_str,
+        width: total_w,
+        height: total_h,
+        layer_count: layer_count,
+        dummy_count: dummy_count,
+        crossings: best_cross,
+        reversed_count: reversed_count,
+        nodes: out_nodes,
+        edges: out_edges,
+        svg: svg,
+    }
+}
+
+/// Renders a clean, flat, deterministic SVG diagram with zero scripts or external resources.
+pub fn render_svg(width: i64, height: i64, nodes: [LayoutNode], edges: [LayoutEdge]) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ")
+    b.push_i64(width)
+    b.push_str(" ")
+    b.push_i64(height)
+    b.push_str("\" width=\"")
+    b.push_i64(width)
+    b.push_str("\" height=\"")
+    b.push_i64(height)
+    b.push_str("\">")
+    b.push_str("<defs><marker id=\"arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"#b0aba3\"/></marker><marker id=\"arrow-rev\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"#ff5266\"/></marker></defs>")
+    b.push_str("<rect width=\"100%\" height=\"100%\" fill=\"#141312\"/>")
+    // Edges first so nodes sit cleanly on top
+    for i in 0u64..edges.len() {
+        let e = edges[i]
+        if e.points.len() >= 2u64 {
+            b.push_str("<path d=\"")
+            for k in 0u64..e.points.len() {
+                let pt = e.points[k]
+                if k == 0u64 {
+                    b.push_str("M ")
+                } else {
+                    b.push_str(" L ")
+                }
+                b.push_i64(pt.x)
+                b.push_str(" ")
+                b.push_i64(pt.y)
+            }
+            if e.reversed {
+                b.push_str("\" fill=\"none\" stroke=\"#ff5266\" stroke-width=\"1.5\" stroke-dasharray=\"5 3\" marker-end=\"url(#arrow-rev)\"/>")
+            } else {
+                b.push_str("\" fill=\"none\" stroke=\"#b0aba3\" stroke-width=\"1.5\" marker-end=\"url(#arrow)\"/>")
+            }
+            if !e.label.is_empty() {
+                let lx: i64 = 0i64
+                let ly: i64 = 0i64
+                if e.points.len() == 2u64 {
+                    let p0 = e.points[0u64]
+                    let p1 = e.points[1u64]
+                    lx = (p0.x + p1.x) / 2i64 + 6i64
+                    ly = (p0.y + p1.y) / 2i64 + 4i64
+                } else {
+                    let mid = e.points.len() / 2u64
+                    let mp = e.points[mid]
+                    lx = mp.x + 6i64
+                    ly = mp.y - 4i64
+                }
+                b.push_str("<text x=\"")
+                b.push_i64(lx)
+                b.push_str("\" y=\"")
+                b.push_i64(ly)
+                b.push_str("\" font-family=\"ui-monospace,monospace\" font-size=\"11\" fill=\"#b0aba3\">")
+                push_xml_escaped(mut b, e.label)
+                b.push_str("</text>")
+            }
+        }
+    }
+    // Nodes
+    for i in 0u64..nodes.len() {
+        let nd = nodes[i]
+        b.push_str("<rect x=\"")
+        b.push_i64(nd.x)
+        b.push_str("\" y=\"")
+        b.push_i64(nd.y)
+        b.push_str("\" width=\"")
+        b.push_i64(nd.width)
+        b.push_str("\" height=\"")
+        b.push_i64(nd.height)
+        b.push_str("\" rx=\"6\" fill=\"#1b1918\" stroke=\"#433e3b\" stroke-width=\"1.2\"/>")
+        b.push_str("<text x=\"")
+        b.push_i64(nd.x + nd.width / 2i64)
+        b.push_str("\" y=\"")
+        b.push_i64(nd.y + nd.height / 2i64 + 4i64)
+        b.push_str("\" text-anchor=\"middle\" font-family=\"ui-monospace,monospace\" font-size=\"12\" fill=\"#efede7\">")
+        push_xml_escaped(mut b, nd.label)
+        b.push_str("</text>")
+    }
+    b.push_str("</svg>")
+    b.to_str() ?? ""
+}
+
+/// Checks geometric correctness invariants on a computed layout:
+/// 1. Zero pairwise bounding-box overlaps among real nodes.
+/// 2. Strictly monotonic primary coordinate across layer indices.
+/// 3. Every node fits strictly inside `[0..width] x [0..height]`.
+/// 4. Every edge has at least 2 routed points.
+pub fn verify_layout_invariants(res: LayoutResult) -> bool {
+    if !res.ok {
+        return false
+    }
+    let n = res.nodes.len()
+    let is_lr = res.direction == "LR"
+    for i in 0u64..n {
+        let a = res.nodes[i]
+        if a.x < 0i64 || a.y < 0i64 || a.x + a.width > res.width || a.y + a.height > res.height {
+            return false
+        }
+        for j in (i + 1u64)..n {
+            let b = res.nodes[j]
+            let overlap_x = a.x < b.x + b.width && b.x < a.x + a.width
+            let overlap_y = a.y < b.y + b.height && b.y < a.y + a.height
+            if overlap_x && overlap_y {
+                return false
+            }
+            if a.layer < b.layer {
+                if is_lr {
+                    if !(a.x + a.width <= b.x) {
+                        return false
+                    }
+                } else {
+                    if !(a.y + a.height <= b.y) {
+                        return false
+                    }
+                }
+            } else if b.layer < a.layer {
+                if is_lr {
+                    if !(b.x + b.width <= a.x) {
+                        return false
+                    }
+                } else {
+                    if !(b.y + b.height <= a.y) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..res.edges.len() {
+        let e = res.edges[i]
+        if e.points.len() < 2u64 {
+            return false
+        }
+        for k in 0u64..e.points.len() {
+            let pt = e.points[k]
+            if pt.x < 0i64 || pt.y < 0i64 || pt.x > res.width || pt.y > res.height {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn write_result_json(res: LayoutResult, mut out: std.bytes.Bytes) {
+    out.push_str("{\"ok\":")
+    out.push_str(if res.ok { "true" } else { "false" })
+    if !res.ok {
+        out.push_str(",\"error\":")
+        std.json.push_str(mut out, res.error)
+        out.push_str("}")
+        return
+    }
+    out.push_str(",\"direction\":")
+    std.json.push_str(mut out, res.direction)
+    out.push_str(",\"width\":")
+    out.push_i64(res.width)
+    out.push_str(",\"height\":")
+    out.push_i64(res.height)
+    out.push_str(",\"layers\":")
+    out.push_u64(res.layer_count)
+    out.push_str(",\"dummyCount\":")
+    out.push_u64(res.dummy_count)
+    out.push_str(",\"crossings\":")
+    out.push_u64(res.crossings)
+    out.push_str(",\"reversedCount\":")
+    out.push_u64(res.reversed_count)
+    out.push_str(",\"nodes\":[")
+    for i in 0u64..res.nodes.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        if res.nodes.get_view(i)  is .Some(nd) {
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, nd.id)
+            out.push_str(",\"label\":")
+            std.json.push_str(mut out, nd.label)
+            out.push_str(",\"layer\":")
+            out.push_u64(nd.layer)
+            out.push_str(",\"order\":")
+            out.push_u64(nd.order)
+            out.push_str(",\"x\":")
+            out.push_i64(nd.x)
+            out.push_str(",\"y\":")
+            out.push_i64(nd.y)
+            out.push_str(",\"width\":")
+            out.push_i64(nd.width)
+            out.push_str(",\"height\":")
+            out.push_i64(nd.height)
+            out.push_str("}")
+        }
+    }
+    out.push_str("],\"edges\":[")
+    for i in 0u64..res.edges.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        if res.edges.get_view(i)  is .Some(e) {
+            out.push_str("{\"from\":")
+            std.json.push_str(mut out, e.from)
+            out.push_str(",\"to\":")
+            std.json.push_str(mut out, e.to)
+            out.push_str(",\"label\":")
+            std.json.push_str(mut out, e.label)
+            out.push_str(",\"reversed\":")
+            out.push_str(if e.reversed { "true" } else { "false" })
+            out.push_str(",\"points\":[")
+            for k in 0u64..e.points.len() {
+                if k > 0u64 {
+                    out.push_byte(44u8)
+                }
+                let pt = e.points[k]
+                out.push_str("[")
+                out.push_i64(pt.x)
+                out.push_str(",")
+                out.push_i64(pt.y)
+                out.push_str("]")
+            }
+            out.push_str("]}")
+        }
+    }
+    out.push_str("],\"svg\":")
+    std.json.push_str(mut out, res.svg)
+    out.push_str("}")
+}
+
+/// Parses JSON graph input and writes structured layout JSON (including pure SVG) into `out`.
+pub fn layout_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
+    let parsed = parse_graph_json(input)
+    let res = match parsed {
+        .Ok((opts, nodes, edges)) => layout_graph(opts, nodes.view_of(), edges.view_of())
+        .Err(msg) => error_result(msg)
+    }
+    write_result_json(res, mut out)
+}
+
+/// Convenience string wrapper returning layout JSON.
+pub fn layout_json(input: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    layout_bytes_into(std.bytes.of_str(input).view_of(), mut b)
+    b.to_str() ?? "{\"ok\":false,\"error\":\"utf8\"}"
+}

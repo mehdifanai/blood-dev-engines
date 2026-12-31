@@ -1,0 +1,911 @@
+namespace blood_wasm_audit
+
+pub const VERSION: str = "0.1.0"
+
+/// Single decoded WebAssembly section metadata entry.
+@derive(Show)
+pub struct SectionInfo {
+    pub id: u8,
+    pub name: str,
+    pub custom_name: str,
+    pub byte_size: u64,
+    pub count: u64,
+}
+
+/// Single decoded WebAssembly import entry with capability classification.
+@derive(Show)
+pub struct ImportInfo {
+    pub module_name: str,
+    pub field_name: str,
+    pub kind: str,
+    pub capability: str,
+    pub risk: str,
+}
+
+/// Function byte-bloat attribution entry.
+@derive(Show)
+pub struct FuncBloat {
+    pub index: u64,
+    pub name: str,
+    pub byte_size: u64,
+}
+
+/// Security / hygiene finding emitted by the WASM binary auditor.
+@derive(Show)
+pub struct AuditFinding {
+    pub code: str,
+    pub severity: str,
+    pub message: str,
+}
+
+/// Complete WebAssembly binary audit report.
+@derive(Show)
+pub struct WasmAuditResult {
+    pub ok: bool,
+    pub error: str,
+    pub error_offset: u64,
+    pub total_bytes: u64,
+    pub version: u32,
+    pub grade: str,
+    pub risk_score: u64,
+    pub zero_imports: bool,
+    pub import_count: u64,
+    pub export_count: u64,
+    pub function_count: u64,
+    pub code_bytes: u64,
+    pub memory_count: u64,
+    pub memory_min_pages: u64,
+    pub memory_has_max: bool,
+    pub memory_max_pages: u64,
+    pub memory_shared: bool,
+    pub table_count: u64,
+    pub table_max_size: u64,
+    pub has_start: bool,
+    pub sections: Vec<SectionInfo>,
+    pub imports: Vec<ImportInfo>,
+    pub top_functions: Vec<FuncBloat>,
+    pub findings: Vec<AuditFinding>,
+}
+
+struct Reader {
+    pub bytes: [u8],
+    pub pos: u64,
+}
+
+struct ParseErr {
+    pub msg: str,
+    pub offset: u64,
+}
+
+priv fn read_u8(mut r: Reader) -> Result<u8, ParseErr> {
+    if r.pos >= r.bytes.len() {
+        return .Err(ParseErr { msg: "unexpected end of binary", offset: r.pos })
+    }
+    let b = r.bytes[r.pos]
+    r.pos += 1u64
+    .Ok(b)
+}
+
+priv fn read_u32_le(mut r: Reader) -> Result<u32, ParseErr> {
+    if r.pos + 4u64 > r.bytes.len() {
+        return .Err(ParseErr { msg: "truncated u32 header field", offset: r.pos })
+    }
+    let b0 = r.bytes[r.pos].to_u32()
+    let b1 = r.bytes[r.pos + 1u64].to_u32()
+    let b2 = r.bytes[r.pos + 2u64].to_u32()
+    let b3 = r.bytes[r.pos + 3u64].to_u32()
+    r.pos += 4u64
+    .Ok(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+/// Bounds-checked unsigned LEB128 decoder for `u32` (rejects > 5 bytes or overflow past 32 bits).
+priv fn read_leb_u32(mut r: Reader) -> Result<u32, ParseErr> {
+    let start = r.pos
+    let result: u32 = 0u32
+    let shift: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let b = match read_u8(mut r) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let low = (b & 0x7fu8).to_u32()
+        if i == 4u64 && (b & 0xf0u8) != 0u8 {
+            return .Err(ParseErr { msg: "LEB128 u32 overflow", offset: start })
+        }
+        result = result | (low << shift)
+        if (b & 0x80u8) == 0u8 {
+            return .Ok(result)
+        }
+        shift += 7u32
+        i += 1u64
+    }
+    .Err(ParseErr { msg: "LEB128 u32 exceeds 5 bytes", offset: start })
+}
+
+/// Skips a signed LEB128 integer up to `max_bytes`.
+priv fn skip_leb_signed(mut r: Reader, max_bytes: u64) -> Result<(), ParseErr> {
+    let start = r.pos
+    let i: u64 = 0u64
+    while i < max_bytes {
+        let b = match read_u8(mut r) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if (b & 0x80u8) == 0u8 {
+            return .Ok(())
+        }
+        i += 1u64
+    }
+    .Err(ParseErr { msg: "signed LEB128 exceeds max length", offset: start })
+}
+
+priv fn read_name(mut r: Reader) -> Result<str, ParseErr> {
+    let len = match read_leb_u32(mut r) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => return .Err(e)
+    }
+    if r.pos + len > r.bytes.len() {
+        return .Err(ParseErr { msg: "truncated UTF-8 name", offset: r.pos })
+    }
+    let slice = r.bytes[r.pos..(r.pos + len)]
+    r.pos += len
+    let s = std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => return .Err(ParseErr { msg: "invalid UTF-8 in name", offset: r.pos - len })
+    }
+    .Ok(s)
+}
+
+priv fn read_limits(mut r: Reader) -> Result<(u64, bool, u64, bool), ParseErr> {
+    let flags = match read_u8(mut r) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if (flags & 0xfcu8) != 0u8 {
+        return .Err(ParseErr { msg: "invalid limits flags", offset: r.pos - 1u64 })
+    }
+    let has_max = (flags & 0x01u8) != 0u8
+    let shared = (flags & 0x02u8) != 0u8
+    let min_v = match read_leb_u32(mut r) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => return .Err(e)
+    }
+    let max_v: u64 = 0u64
+    if has_max {
+        max_v = match read_leb_u32(mut r) {
+            .Ok(v) => v.to_u64()
+            .Err(e) => return .Err(e)
+        }
+        if max_v < min_v {
+            return .Err(ParseErr { msg: "invalid limits: max < min", offset: r.pos })
+        }
+    }
+    .Ok((min_v, has_max, max_v, shared))
+}
+
+priv fn section_label(id: u8) -> str {
+    match id {
+        0u8 => "custom"
+        1u8 => "type"
+        2u8 => "import"
+        3u8 => "function"
+        4u8 => "table"
+        5u8 => "memory"
+        6u8 => "global"
+        7u8 => "export"
+        8u8 => "start"
+        9u8 => "element"
+        10u8 => "code"
+        11u8 => "data"
+        12u8 => "datacount"
+        _ => "unknown"
+    }
+}
+
+priv fn classify_import(mod_name: str, field_name: str) -> (str, str) {
+    let ml = std.text.ascii_lower_str(mod_name)
+    let fl = std.text.ascii_lower_str(field_name)
+    if ml.starts_with("wasi") {
+        if fl.starts_with("path_") || fl.starts_with("fd_read") || fl.starts_with("fd_seek") || fl.starts_with("fd_close") || fl.starts_with("fd_prestat") {
+            return ("wasi:fs", "high")
+        }
+        if fl == "fd_write" {
+            return ("wasi:stdio_or_fs", "medium")
+        }
+        if fl.starts_with("sock_") {
+            return ("wasi:net", "high")
+        }
+        if fl.starts_with("environ_") || fl.starts_with("args_") {
+            return ("wasi:env", "medium")
+        }
+        if fl.starts_with("random_") {
+            return ("wasi:random", "low")
+        }
+        if fl.starts_with("clock_") || fl.starts_with("poll_") {
+            return ("wasi:clock", "low")
+        }
+        if fl.starts_with("proc_") {
+            return ("wasi:process", "medium")
+        }
+        return ("wasi:other", "medium")
+    }
+    if ml == "env" {
+        return ("host:env", "high")
+    }
+    ("host:custom", "high")
+}
+
+priv fn err_result(msg: str, offset: u64, total: u64) -> WasmAuditResult {
+    WasmAuditResult {
+        ok: false, error: msg.clone(), error_offset: offset, total_bytes: total, version: 0u32,
+        grade: "F", risk_score: 100u64, zero_imports: false, import_count: 0u64, export_count: 0u64,
+        function_count: 0u64, code_bytes: 0u64, memory_count: 0u64, memory_min_pages: 0u64,
+        memory_has_max: false, memory_max_pages: 0u64, memory_shared: false, table_count: 0u64,
+        table_max_size: 0u64, has_start: false, sections: [], imports: [], top_functions: [],
+        findings: [AuditFinding { code: "WASM000", severity: "error", message: msg.clone() }],
+    }
+}
+
+priv fn sort_bloat_desc(mut xs: Vec<FuncBloat>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = xs[i].clone()
+        let j = i
+        while j > 0u64 && xs[j - 1u64].byte_size < key.byte_size {
+            xs[j] = xs[j - 1u64].clone()
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+/// Audits raw WebAssembly binary bytes with strict bounds checking (never traps on malformed input).
+pub fn audit_wasm_bytes(bytes: [u8]) -> WasmAuditResult {
+    let total = bytes.len()
+    if total < 8u64 {
+        return err_result("binary shorter than 8-byte WebAssembly header", 0u64, total)
+    }
+    // Magic \0asm
+    if bytes[0u64] != 0x00u8 || bytes[1u64] != 0x61u8 || bytes[2u64] != 0x73u8 || bytes[3u64] != 0x6du8 {
+        return err_result("invalid WebAssembly magic bytes (expected \\0asm)", 0u64, total)
+    }
+    let r = Reader { bytes: bytes, pos: 4u64 }
+    let ver = match read_u32_le(mut r) {
+        .Ok(v) => v
+        .Err(e) => return err_result(e.msg, e.offset, total)
+    }
+    if ver != 1u32 {
+        return err_result("unsupported WebAssembly binary version (expected 1)", 4u64, total)
+    }
+
+    let sections: Vec<SectionInfo> = []
+    let imports: Vec<ImportInfo> = []
+    let export_names: Map<u64, str> = Map.new()
+    let findings: Vec<AuditFinding> = []
+    let imported_func_count: u64 = 0u64
+    let defined_func_count: u64 = 0u64
+    let export_count: u64 = 0u64
+    let code_bytes: u64 = 0u64
+    let mem_count: u64 = 0u64
+    let mem_min: u64 = 0u64
+    let mem_has_max = false
+    let mem_max: u64 = 0u64
+    let mem_shared = false
+    let table_count: u64 = 0u64
+    let table_max: u64 = 0u64
+    let table_has_unbounded = false
+    let has_code_sec = false
+    let code_func_count: u64 = 0u64
+    let has_start = false
+    let func_sizes: Vec<u64> = []
+    let last_sec_order: u8 = 0u8
+
+    while r.pos < total {
+        let sec_start = r.pos
+        let sec_id = match read_u8(mut r) {
+            .Ok(v) => v
+            .Err(e) => return err_result(e.msg, e.offset, total)
+        }
+        let sec_len = match read_leb_u32(mut r) {
+            .Ok(v) => v.to_u64()
+            .Err(e) => return err_result(e.msg, e.offset, total)
+        }
+        let payload_start = r.pos
+        if payload_start + sec_len > total {
+            return err_result("truncated WebAssembly section payload", sec_start, total)
+        }
+        let payload_end = payload_start + sec_len
+        if sec_id > 12u8 {
+            return err_result("unknown WebAssembly section id", sec_start, total)
+        }
+        // Check section ordering (DataCount=12 sits between Element=9 and Code=10)
+        if sec_id != 0u8 {
+            let order_key = if sec_id == 12u8 {
+                95u8
+            } else if sec_id >= 10u8 {
+                (sec_id * 10u8) + 5u8
+            } else {
+                sec_id * 10u8
+            }
+            if order_key <= last_sec_order {
+                findings.push(AuditFinding {
+                    code: "WASM007",
+                    severity: "warning",
+                    message: "Section '${section_label(sec_id)}' appears out of canonical order",
+                })
+            }
+            last_sec_order = order_key
+        }
+
+        let sr = Reader { bytes: bytes[0u64..payload_end], pos: payload_start }
+        let sec_count: u64 = 0u64
+        let custom_name = ""
+
+        if sec_id == 0u8 {
+            match read_name(mut sr) {
+                .Ok(nm) => custom_name = nm
+                .Err(e) => return err_result(e.msg, e.offset, total)
+            }
+        } else if sec_id == 1u8 {
+            let cnt = match read_leb_u32(mut sr) {
+                .Ok(c) => c.to_u64()
+                .Err(e) => return err_result(e.msg, e.offset, total)
+            }
+            sec_count = cnt
+            for _i in 0u64..cnt {
+                let form = match read_u8(mut sr) {
+                    .Ok(v) => v
+                    .Err(e) => return err_result(e.msg, e.offset, total)
+                }
+                if form != 0x60u8 {
+                    return err_result("invalid functype tag in type section", sr.pos - 1u64, total)
+                }
+                let p_cnt = match read_leb_u32(mut sr) {
+                    .Ok(v) => v.to_u64()
+                    .Err(e) => return err_result(e.msg, e.offset, total)
+                }
+                if sr.pos + p_cnt > payload_end {
+                    return err_result("truncated type parameter list", sr.pos, total)
+                }
+                sr.pos += p_cnt
+                let r_cnt = match read_leb_u32(mut sr) {
+                    .Ok(v) => v.to_u64()
+                    .Err(e) => return err_result(e.msg, e.offset, total)
+                }
+                if sr.pos + r_cnt > payload_end {
+                    return err_result("truncated type result list", sr.pos, total)
+                }
+                sr.pos += r_cnt
+            }
+        } else if sec_id == 2u8 {
+            let cnt = match read_leb_u32(mut sr) {
+                .Ok(c) => c.to_u64()
+                .Err(e) => return err_result(e.msg, e.offset, total)
+            }
+            sec_count = cnt
+            for _i in 0u64..cnt {
+                let mname = match read_name(mut sr) {
+                    .Ok(s) => s
+                    .Err(e) => return err_result(e.msg, e.offset, total)
+                }
+                let fname = match read_name(mut sr) {
+                    .Ok(s) => s
+                    .Err(e) => return err_result(e.msg, e.offset, total)
+                }
+                let desc = match read_u8(mut sr) {
+                    .Ok(d) => d
+                    .Err(e) => return err_result(e.msg, e.offset, total)
+                }
+                let kind_str = "unknown"
+                if desc == 0x00u8 {
+                    kind_str = "func"
+                    imported_func_count += 1u64
+                    let _ = match read_leb_u32(mut sr) {
+                        .Ok(v) => v
+                        .Err(e) => return err_result(e.msg, e.offset, total)
+                    }
+                } else if desc == 0x01u8 {
+                    kind_str = "table"
+                    let _ = match read_u8(mut sr) {
+                        .Ok(v) => v
+                        .Err(e) => return err_result(e.msg, e.offset, total)
+                    }
+                    let _ = match read_limits(mut sr) {
+                        .Ok(v) => v
+                        .Err(e) => return err_result(e.msg, e.offset, total)
+                    }
+                } else if desc == 0x02u8 {
+                    kind_str = "memory"
+                    mem_count += 1u64
+                    match read_limits(mut sr) {
+                        .Ok((mn, hm, mx, sh)) => {
+                            mem_min = mn
+                            mem_has_max = hm
+                            mem_max = mx
+                            mem_shared = sh
+                        }
+                        .Err(e) => return err_result(e.msg, e.offset, total)
+                    }
+                } else if desc == 0x03u8 {
+                    kind_str = "global"
+                    let _ = match read_u8(mut sr) {
+                        .Ok(v) => v
+                        .Err(e) => return err_result(e.msg, e.offset, total)
+                    }
+                    let _ = match read_u8(mut sr) {
+                        .Ok(v) => v
+                        .Err(e) => return err_result(e.msg, e.offset, total)
+                    }
+                } else {
+                    return err_result("invalid import descriptor kind", sr.pos - 1u64, total)
+                }
+                let (cap, risk) = classify_import(mname, fname)
+                imports.push(ImportInfo {
+                    module_name: mname,
+                    field_name: fname,
+                    kind: kind_str,
+                    capability: cap,
+                    risk: risk,
+                })
+            }
+        } else if sec_id == 3u8 {
+            match read_leb_u32(mut sr) {
+                .Ok(c) => {
+                    sec_count = c.to_u64()
+                    defined_func_count = c.to_u64()
+                }
+                .Err(e) => return err_result(e.msg, e.offset, total)
+            }
+        } else if sec_id == 4u8 {
+            let cnt = match read_leb_u32(mut sr) {
+                .Ok(c) => c.to_u64()
+                .Err(e) => return err_result(e.msg, e.offset, total)
+            }
+            sec_count = cnt
+            table_count += cnt
+            for _i in 0u64..cnt {
+                let _elem_t = match read_u8(mut sr) {
+                    .Ok(v) => v
+                    .Err(e) => return err_result(e.msg, e.offset, total)
+                }
+                match read_limits(mut sr) {
+                    .Ok((mn, hm, mx, _sh)) => {
+                        if !hm {
+                            table_has_unbounded = true
+                        }
+                        let span = if hm { mx } else { mn }
+                        if span > table_max {
+                            table_max = span
+                        }
+                    }
+                    .Err(e) => return err_result(e.msg, e.offset, total)
+                }
+            }
+        } else if sec_id == 5u8 {
+            let cnt = match read_leb_u32(mut sr) {
+                .Ok(c) => c.to_u64()
+                .Err(e) => return err_result(e.msg, e.offset, total)
+            }
+            sec_count = cnt
+            mem_count += cnt
+            for _i in 0u64..cnt {
+                match read_limits(mut sr) {
+                    .Ok((mn, hm, mx, sh)) => {
+                        if mn > mem_min {
+                            mem_min = mn
+                        }
+                        if hm {
+                            mem_has_max = true
+                            if mx > mem_max {
+                                mem_max = mx
+                            }
+                        }
+                        if sh {
+                            mem_shared = true
+                        }
+                    }
+                    .Err(e) => return err_result(e.msg, e.offset, total)
+                }
+            }
+        } else if sec_id == 6u8 {
+            match read_leb_u32(mut sr) {
+                .Ok(c) => sec_count = c.to_u64()
+                .Err(e) => return err_result(e.msg, e.offset, total)
+            }
+        } else if sec_id == 7u8 {
+            let cnt = match read_leb_u32(mut sr) {
+                .Ok(c) => c.to_u64()
+                .Err(e) => return err_result(e.msg, e.offset, total)
+            }
+            sec_count = cnt
+            export_count = cnt
+            for _i in 0u64..cnt {
+                let ename = match read_name(mut sr) {
+                    .Ok(s) => s
+                    .Err(e) => return err_result(e.msg, e.offset, total)
+                }
+                let kind = match read_u8(mut sr) {
+                    .Ok(v) => v
+                    .Err(e) => return err_result(e.msg, e.offset, total)
+                }
+                let idx = match read_leb_u32(mut sr) {
+                    .Ok(v) => v.to_u64()
+                    .Err(e) => return err_result(e.msg, e.offset, total)
+                }
+                if kind == 0x00u8 {
+                    export_names.insert(idx, ename)
+                }
+            }
+        } else if sec_id == 8u8 {
+            has_start = true
+            sec_count = 1u64
+            let _ = match read_leb_u32(mut sr) {
+                .Ok(v) => v
+                .Err(e) => return err_result(e.msg, e.offset, total)
+            }
+        } else if sec_id == 9u8 {
+            match read_leb_u32(mut sr) {
+                .Ok(c) => sec_count = c.to_u64()
+                .Err(e) => return err_result(e.msg, e.offset, total)
+            }
+        } else if sec_id == 10u8 {
+            has_code_sec = true
+            code_bytes = sec_len
+            let cnt = match read_leb_u32(mut sr) {
+                .Ok(c) => c.to_u64()
+                .Err(e) => return err_result(e.msg, e.offset, total)
+            }
+            sec_count = cnt
+            code_func_count = cnt
+            for _i in 0u64..cnt {
+                let bsize = match read_leb_u32(mut sr) {
+                    .Ok(c) => c.to_u64()
+                    .Err(e) => return err_result(e.msg, e.offset, total)
+                }
+                if sr.pos + bsize > payload_end {
+                    return err_result("truncated WebAssembly function body", sr.pos, total)
+                }
+                func_sizes.push(bsize)
+                sr.pos += bsize
+            }
+        } else if sec_id == 11u8 || sec_id == 12u8 {
+            match read_leb_u32(mut sr) {
+                .Ok(c) => sec_count = c.to_u64()
+                .Err(e) => return err_result(e.msg, e.offset, total)
+            }
+        }
+
+        sections.push(SectionInfo {
+            id: sec_id,
+            name: section_label(sec_id),
+            custom_name: custom_name,
+            byte_size: sec_len,
+            count: sec_count,
+        })
+        r.pos = payload_end
+    }
+
+    if (has_code_sec && code_func_count != defined_func_count) || (!has_code_sec && defined_func_count > 0u64) {
+        return err_result("function section count does not match code section count", total, total)
+    }
+
+    // Build top-10 largest function bloat list
+    let bloat: Vec<FuncBloat> = []
+    for i in 0u64..func_sizes.len() {
+        let fidx = imported_func_count + i
+        let nm = export_names.lookup(fidx) ?? "func_$fidx"
+        bloat.push(FuncBloat { index: fidx, name: nm, byte_size: func_sizes[i] })
+    }
+    sort_bloat_desc(mut bloat)
+    let top_n = if bloat.len() > 10u64 { 10u64 } else { bloat.len() }
+    let top_functions: Vec<FuncBloat> = []
+    for i in 0u64..top_n {
+        top_functions.push(bloat[i].clone())
+    }
+
+    // Risk scoring & findings
+    let risk: u64 = 0u64
+    let high_imp: u64 = 0u64
+    let med_imp: u64 = 0u64
+    for i in 0u64..imports.len() {
+        if imports[i].risk == "high" {
+            high_imp += 1u64
+            risk += 25u64
+        } else if imports[i].risk == "medium" {
+            med_imp += 1u64
+            risk += 12u64
+        } else {
+            risk += 4u64
+        }
+    }
+    if imports.len() > 0u64 {
+        findings.push(AuditFinding {
+            code: "WASM001",
+            severity: if high_imp > 0u64 { "error" } else { "warning" },
+            message: "Module declares ${imports.len()} host import(s) ($high_imp high-risk, $med_imp medium-risk); not zero-import sandboxed",
+        })
+    }
+    if mem_count > 0u64 && !mem_has_max {
+        risk += 10u64
+        findings.push(AuditFinding {
+            code: "WASM002",
+            severity: "warning",
+            message: "Linear memory omits a declared maximum page bound",
+        })
+    }
+    if mem_min > 256u64 {
+        risk += 10u64
+        findings.push(AuditFinding {
+            code: "WASM003",
+            severity: "warning",
+            message: "Initial linear memory ($mem_min pages) exceeds 16 MiB (256 pages)",
+        })
+    }
+    if mem_shared {
+        risk += 15u64
+        findings.push(AuditFinding {
+            code: "WASM004",
+            severity: "warning",
+            message: "Shared linear memory enabled (multi-thread / timing side-channel surface)",
+        })
+    }
+    if table_count > 0u64 && (table_has_unbounded || table_max > 1024u64) {
+        risk += 8u64
+        let tmsg = if table_has_unbounded {
+            "Indirect call table omits a declared maximum bound"
+        } else {
+            "Large indirect call table (span $table_max entries)"
+        }
+        findings.push(AuditFinding {
+            code: "WASM005",
+            severity: "note",
+            message: tmsg,
+        })
+    }
+    if has_start {
+        risk += 5u64
+        findings.push(AuditFinding {
+            code: "WASM006",
+            severity: "note",
+            message: "Module defines a start section executed automatically at instantiation",
+        })
+    }
+    if risk > 100u64 {
+        risk = 100u64
+    }
+
+    let grade = if risk == 0u64 {
+        "A"
+    } else if risk <= 15u64 {
+        "B"
+    } else if risk <= 35u64 {
+        "C"
+    } else if risk <= 65u64 {
+        "D"
+    } else {
+        "F"
+    }
+
+    WasmAuditResult {
+        ok: true,
+        error: "",
+        error_offset: 0u64,
+        total_bytes: total,
+        version: ver,
+        grade: grade,
+        risk_score: risk,
+        zero_imports: imports.len() == 0u64,
+        import_count: imports.len(),
+        export_count: export_count,
+        function_count: defined_func_count,
+        code_bytes: code_bytes,
+        memory_count: mem_count,
+        memory_min_pages: mem_min,
+        memory_has_max: mem_has_max,
+        memory_max_pages: mem_max,
+        memory_shared: mem_shared,
+        table_count: table_count,
+        table_max_size: table_max,
+        has_start: has_start,
+        sections: sections,
+        imports: imports,
+        top_functions: top_functions,
+        findings: findings,
+    }
+}
+
+priv fn decode_input_bytes(input: [u8]) -> Result<Vec<u8>, str> {
+    if input.len() == 0u64 {
+        return .Err("empty input")
+    }
+    // Accept raw WebAssembly binary directly if it starts with `\0asm` magic!
+    if input.len() >= 4u64 && input[0u64] == 0x00u8 && input[1u64] == 0x61u8 && input[2u64] == 0x73u8 && input[3u64] == 0x6du8 {
+        return .Ok(input.to_vec())
+    }
+    let raw = std.text.from_utf8_slice(input) catch {
+        // Non-UTF8 raw binary (probably malformed wasm header): forward directly so auditor diagnoses offset!
+        std.Malformed { .. } => return .Ok(input.to_vec())
+    }
+    let trimmed = raw.trim()
+    if trimmed.starts_with("{") {
+        let c = std.json.Cursor.new(input)
+        let hex_str = ""
+        let b64_str = ""
+        let ok = try {
+            let done = false
+            while !done {
+                let fo = c.next_field()?
+                if fo is .Some(f) {
+                    let k = f.key_str()?
+                    if k == "hex" {
+                        hex_str = f.value.as_str()?
+                    } else if k == "base64" || k == "b64" {
+                        b64_str = f.value.as_str()?
+                    } else {
+                        let _sk = f.value
+_sk.skip_value()?
+                    }
+                } else {
+                    done = true
+                }
+            }
+            if !c.at_end() {
+                return .Err("trailing tokens after JSON object")
+            }
+            true
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if !ok {
+            return .Err("malformed JSON wrapper")
+        }
+        if !hex_str.is_empty() {
+            let clean = hex_str.replace(" ", "").replace("\n", "").replace("\r", "")
+            let dec = std.enc.hex_decode_vec(clean) catch {
+                std.Malformed { .. } => return .Err("invalid hex payload")
+            }
+            return .Ok(dec)
+        }
+        if !b64_str.is_empty() {
+            let clean = b64_str.replace(" ", "").replace("\n", "").replace("\r", "")
+            let dec = std.enc.base64_decode_vec_with(std.bytes.of_str(clean).view_of(), .Standard, .Lenient) catch {
+                std.Malformed { .. } => return .Err("invalid base64 payload")
+            }
+            return .Ok(dec)
+        }
+        return .Err("JSON wrapper requires 'hex' or 'base64' field")
+    }
+    // Forward raw bytes so malformed-magic test vectors return clean offset errors
+    .Ok(input.to_vec())
+}
+
+/// Audits raw `.wasm` bytes or `{hex}`/`{base64}` JSON wrapper and writes JSON report into `out`.
+pub fn audit_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
+    let decoded = decode_input_bytes(input)
+    let res = match decoded {
+        .Ok(bs) => audit_wasm_bytes(bs.view_of())
+        .Err(msg) => err_result(msg, 0u64, input.len())
+    }
+    if !res.ok {
+        out.push_str("{\"ok\":false,\"error\":")
+        std.json.push_str(mut out, res.error)
+        out.push_str(",\"offset\":")
+        out.push_u64(res.error_offset)
+        out.push_str(",\"totalBytes\":")
+        out.push_u64(res.total_bytes)
+        out.push_str(",\"grade\":\"F\"}")
+        return
+    }
+    out.push_str("{\"ok\":true,\"totalBytes\":")
+    out.push_u64(res.total_bytes)
+    out.push_str(",\"version\":")
+    out.push_u64(res.version.to_u64())
+    out.push_str(",\"grade\":")
+    std.json.push_str(mut out, res.grade)
+    out.push_str(",\"riskScore\":")
+    out.push_u64(res.risk_score)
+    out.push_str(",\"zeroImports\":")
+    out.push_str(if res.zero_imports { "true" } else { "false" })
+    out.push_str(",\"importCount\":")
+    out.push_u64(res.import_count)
+    out.push_str(",\"exportCount\":")
+    out.push_u64(res.export_count)
+    out.push_str(",\"functionCount\":")
+    out.push_u64(res.function_count)
+    out.push_str(",\"codeBytes\":")
+    out.push_u64(res.code_bytes)
+    out.push_str(",\"memory\":{\"count\":")
+    out.push_u64(res.memory_count)
+    out.push_str(",\"minPages\":")
+    out.push_u64(res.memory_min_pages)
+    out.push_str(",\"hasMax\":")
+    out.push_str(if res.memory_has_max { "true" } else { "false" })
+    out.push_str(",\"maxPages\":")
+    out.push_u64(res.memory_max_pages)
+    out.push_str(",\"shared\":")
+    out.push_str(if res.memory_shared { "true" } else { "false" })
+    out.push_str("},\"table\":{\"count\":")
+    out.push_u64(res.table_count)
+    out.push_str(",\"maxSize\":")
+    out.push_u64(res.table_max_size)
+    out.push_str("},\"hasStart\":")
+    out.push_str(if res.has_start { "true" } else { "false" })
+    out.push_str(",\"sections\":[")
+    for i in 0u64..res.sections.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        if res.sections.get_view(i)  is .Some(sc) {
+            out.push_str("{\"id\":")
+            out.push_u64(sc.id.to_u64())
+            out.push_str(",\"name\":")
+            std.json.push_str(mut out, sc.name)
+            out.push_str(",\"customName\":")
+            std.json.push_str(mut out, sc.custom_name)
+            out.push_str(",\"bytes\":")
+            out.push_u64(sc.byte_size)
+            out.push_str(",\"count\":")
+            out.push_u64(sc.count)
+            out.push_str("}")
+        }
+    }
+    out.push_str("],\"imports\":[")
+    for i in 0u64..res.imports.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        if res.imports.get_view(i)  is .Some(im) {
+            out.push_str("{\"module\":")
+            std.json.push_str(mut out, im.module_name)
+            out.push_str(",\"name\":")
+            std.json.push_str(mut out, im.field_name)
+            out.push_str(",\"kind\":")
+            std.json.push_str(mut out, im.kind)
+            out.push_str(",\"capability\":")
+            std.json.push_str(mut out, im.capability)
+            out.push_str(",\"risk\":")
+            std.json.push_str(mut out, im.risk)
+            out.push_str("}")
+        }
+    }
+    out.push_str("],\"topFunctions\":[")
+    for i in 0u64..res.top_functions.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        if res.top_functions.get_view(i)  is .Some(tf) {
+            out.push_str("{\"index\":")
+            out.push_u64(tf.index)
+            out.push_str(",\"name\":")
+            std.json.push_str(mut out, tf.name)
+            out.push_str(",\"bytes\":")
+            out.push_u64(tf.byte_size)
+            out.push_str("}")
+        }
+    }
+    out.push_str("],\"findings\":[")
+    for i in 0u64..res.findings.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        if res.findings.get_view(i)  is .Some(fd) {
+            out.push_str("{\"code\":")
+            std.json.push_str(mut out, fd.code)
+            out.push_str(",\"severity\":")
+            std.json.push_str(mut out, fd.severity)
+            out.push_str(",\"message\":")
+            std.json.push_str(mut out, fd.message)
+            out.push_str("}")
+        }
+    }
+    out.push_str("]}")
+}
+
+/// Convenience string wrapper accepting JSON `{hex|base64}`.
+pub fn audit_json(input: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    audit_bytes_into(std.bytes.of_str(input).view_of(), mut b)
+    b.to_str() ?? "{\"ok\":false,\"error\":\"utf8\"}"
+}
