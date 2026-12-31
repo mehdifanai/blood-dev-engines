@@ -1,6 +1,6 @@
 Package {
     name: "dev_engines_cli"
-    version: "0.1.1"
+    version: "0.1.2"
     entry: "dev_engines_cli.main"
     caps: [.Stdio, .Fs, .Env]
     deps: [

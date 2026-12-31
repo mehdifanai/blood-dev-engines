@@ -361,6 +361,23 @@ test "redos_ida_candidate_rejection_and_cycle_multiples" {
     assert(cyc_272.ok && cyc_272.nfa_states == 272u64 && cyc_272.status == "inconclusive" && cyc_272.inconclusive)
 }
 
+test "redos_product_bridge_dead_end_fanout_bounded" {
+    // Large dead-end fan-out in dp (!reach_p), dq (!reach_q), and db (!reach_q) inside
+    // bfs_product_cycle_bridge must be uniformly counted against step_cap and exit cleanly as inconclusive.
+    let fanout_pat = "^(?:[ab]{3})+(?:a{0,25})z(?:[ab]{4})+(?:a{0,25})?$"
+    let r_fan = analyze_patterns(fanout_pat, "")
+    assert(r_fan.ok && !r_fan.vulnerable && r_fan.inconclusive && r_fan.status == "inconclusive")
+    assert(r_fan.ambiguity == "inconclusive" && !r_fan.complexity.contains("linear"))
+    assert(r_fan.complexity.contains("product cycle-bridge cap"))
+
+    let j_fan = analyze_json("{\"pattern\":\"^(?:[ab]{3})+(?:a{0,25})z(?:[ab]{4})+(?:a{0,25})?$\"}")
+    assert(j_fan.contains("\"ok\":true") && j_fan.contains("\"status\":\"inconclusive\"") && j_fan.contains("\"inconclusive\":true"))
+
+    // Matching-period dead-end fan-out control stays bounded and resolves cleanly as safe.
+    let r_ctrl = analyze_patterns("^(?:[ab]{3})+(?:a{0,30})z(?:[ab]{3})+(?:a{0,30})?$", "")
+    assert(r_ctrl.ok && !r_ctrl.vulnerable && !r_ctrl.inconclusive && r_ctrl.status == "safe")
+}
+
 test "verify_property_redos_witness_and_matcher_soundness" {
     verify.property(.{ seed: 202633u64, trials: 40u64, name: "redos_eda_witness_ambiguous" }) { mut t =>
         let chars: Vec<str> = ["a", "b", "x", "0"]

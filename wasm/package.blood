@@ -1,6 +1,6 @@
 Package {
     name: "blood_dev_engines_wasm"
-    version: "0.1.1"
+    version: "0.1.2"
     caps: []
     ffi: Ffi { symbols: ["dagre_layout", "gha_audit", "redos_analyze", "pubgrub_solve", "wasm_audit_module", "doctor_audit"] }
     deps: [
