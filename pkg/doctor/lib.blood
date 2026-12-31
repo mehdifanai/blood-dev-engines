@@ -1,6 +1,6 @@
 namespace blood_doctor
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 pub const DEFAULT_TOOLCHAIN: str = "0.0.28"
 
 /// Named text file passed to `blood_doctor`.

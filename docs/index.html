@@ -26,13 +26,13 @@
   <main class="shell">
     <section class="intro">
       <h1>blood-dev-engines Studio</h1>
-      <p class="lead">Six zero-capability (<code>caps: []</code>) Blood <code>v0.0.28</code> engines compiled into a single freestanding <code>0</code>-import WebAssembly binary (<code>112.4 KiB</code> Brotli, <code>350,122 B</code> raw). Everything runs locally in your browser with zero network requests.</p>
+      <p class="lead">Six zero-capability (<code>caps: []</code>) Blood <code>v0.0.28</code> engines compiled into a single freestanding <code>0</code>-import WebAssembly binary (<code>113.7 KiB</code> Brotli, <code>355,492 B</code> raw). Everything runs locally in your browser with zero network requests.</p>
       <div class="metrics-row tabular" aria-label="Verified WASM metrics">
         <span><strong>0</strong> host imports</span>
         <span><strong>6</strong> engines</span>
-        <span><strong>112.4 KiB</strong> Brotli</span>
+        <span><strong>113.7 KiB</strong> Brotli</span>
         <span><strong>46 / 46</strong> tests green</span>
-        <span><strong>72 / 72</strong> WASM checks</span>
+        <span><strong>82 / 82</strong> WASM checks</span>
       </div>
     </section>
 
@@ -105,12 +105,12 @@
             </tr>
           </thead>
           <tbody>
-            <tr><td><code>wasm_audit_module</code></td><td>Header, sections, imports &amp; bloat</td><td class="num">1.6 µs</td><td class="num">625,000 ops/s</td><td class="num">5.41 ms</td></tr>
-            <tr><td><code>doctor_audit</code></td><td>Workspace &amp; HOL hygiene rules</td><td class="num">6.7 µs</td><td class="num">149,254 ops/s</td><td class="num">5.44 ms</td></tr>
-            <tr><td><code>gha_audit</code></td><td>YAML workflow to SARIF 2.1.0</td><td class="num">11.6 µs</td><td class="num">86,207 ops/s</td><td class="num">5.17 ms</td></tr>
-            <tr><td><code>dagre_layout</code></td><td>Cycle break, dummies, barycenter &amp; SVG</td><td class="num">26.2 µs</td><td class="num">38,168 ops/s</td><td class="num">5.11 ms</td></tr>
-            <tr><td><code>redos_analyze</code></td><td>NFA EDA product graph + witness count</td><td class="num">29.9 µs</td><td class="num">33,445 ops/s</td><td class="num">5.03 ms</td></tr>
-            <tr><td><code>pubgrub_solve</code></td><td>SemVer CDCL + post-solve proof</td><td class="num">109.7 µs</td><td class="num">9,116 ops/s</td><td class="num">5.15 ms</td></tr>
+            <tr><td><code>wasm_audit_module</code></td><td>Header, sections, imports &amp; bloat</td><td class="num">1.7 µs</td><td class="num">588,235 ops/s</td><td class="num">5.19 ms</td></tr>
+            <tr><td><code>doctor_audit</code></td><td>Workspace &amp; HOL hygiene rules</td><td class="num">6.9 µs</td><td class="num">144,928 ops/s</td><td class="num">5.40 ms</td></tr>
+            <tr><td><code>gha_audit</code></td><td>YAML workflow to SARIF 2.1.0</td><td class="num">12.3 µs</td><td class="num">81,301 ops/s</td><td class="num">5.60 ms</td></tr>
+            <tr><td><code>dagre_layout</code></td><td>Cycle break, dummies, barycenter &amp; SVG</td><td class="num">26.7 µs</td><td class="num">37,453 ops/s</td><td class="num">5.06 ms</td></tr>
+            <tr><td><code>redos_analyze</code></td><td>NFA EDA product graph + witness count</td><td class="num">24.0 µs</td><td class="num">41,667 ops/s</td><td class="num">5.29 ms</td></tr>
+            <tr><td><code>pubgrub_solve</code></td><td>SemVer CDCL + post-solve proof</td><td class="num">110.1 µs</td><td class="num">9,083 ops/s</td><td class="num">5.03 ms</td></tr>
           </tbody>
         </table>
       </div>

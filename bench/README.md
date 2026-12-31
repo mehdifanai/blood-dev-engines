@@ -13,35 +13,35 @@ node bench/verify_wasm.mjs .blood-db/blood_dev_engines.wasm
 
 | Metric | Value |
 | --- | ---: |
-| Raw `.wasm` | `350,122 B` (`341.9 KiB`) |
-| Gzip (`level 9`) | `143,520 B` (`140.2 KiB`) |
-| Brotli | `115,126 B` (`112.4 KiB`) |
+| Raw `.wasm` | `355,492 B` (`347.2 KiB`) |
+| Gzip (`level 9`) | `145,652 B` (`142.2 KiB`) |
+| Brotli | `116,458 B` (`113.7 KiB`) |
 | Host imports | `0` |
 | Exports | `11` (`6` engine entrypoints + `memory`, `blood_alloc`, `blood_free`, runtime metadata) |
-| Defined functions | `565` (`334,863 B` code section) |
+| Defined functions | `575` (`340,162 B` code section) |
 | Initial linear memory | `17` pages (`1.06 MiB`, no declared max — self-audit grade `B`, risk `10`) |
 
 ## Execution Medians (`bench_suite.mjs`, `iters=500`, `200` for ReDoS/PubGrub)
 
 | Engine / Runtime | Median Latency | Throughput | Notes |
 | --- | ---: | ---: | --- |
-| Blood WASM `wasm_audit_module` | `1.6 µs` | `625,000 ops/s` | Full LEB128 + sections + capability grade + bloat JSON |
-| Blood WASM `doctor_audit` | `6.7 µs` | `149,254 ops/s` | Workspace + manifest + workflow + file hygiene rules |
-| Blood WASM `gha_audit` | `11.6 µs` | `86,207 ops/s` | Two-pass YAML parser + SARIF 2.1.0 serializer |
-| Blood WASM `dagre_layout` | `26.2 µs` | `38,168 ops/s` | Cycle break + dummies + barycenter + coords + SVG |
-| Blood WASM `redos_analyze` | `29.9 µs` | `33,445 ops/s` | Regex AST + Thompson NFA + EDA product graph + witness count |
-| Blood WASM `pubgrub_solve` | `109.7 µs` | `9,116 ops/s` | SemVer interval algebra + CDCL + post-solve verifier |
+| Blood WASM `wasm_audit_module` | `1.7 µs` | `588,235 ops/s` | Full LEB128 + sections + capability grade + bloat JSON |
+| Blood WASM `doctor_audit` | `6.9 µs` | `144,928 ops/s` | Workspace + manifest + workflow + file hygiene rules |
+| Blood WASM `gha_audit` | `12.3 µs` | `81,301 ops/s` | Two-pass YAML parser + SARIF 2.1.0 serializer |
+| Blood WASM `dagre_layout` | `26.7 µs` | `37,453 ops/s` | Cycle break + dummies + barycenter + coords + SVG |
+| Blood WASM `redos_analyze` | `24.0 µs` | `41,667 ops/s` | Regex AST + Thompson NFA + EDA product graph + witness count |
+| Blood WASM `pubgrub_solve` | `110.1 µs` | `9,083 ops/s` | SemVer interval algebra + CDCL + post-solve verifier |
 
 ### End-to-End Native CLI Subprocess Median (`dev_engines_cli`, 10 spawns incl. OS process creation)
 
 | Subcommand | Median (ms) |
 | --- | ---: |
-| `redos` | `5.03 ms` |
-| `dagre` | `5.11 ms` |
-| `pubgrub` | `5.15 ms` |
-| `gha` | `5.17 ms` |
-| `wasm-audit` | `5.41 ms` |
-| `doctor` | `5.44 ms` |
+| `pubgrub` | `5.03 ms` |
+| `dagre` | `5.06 ms` |
+| `wasm-audit` | `5.19 ms` |
+| `redos` | `5.29 ms` |
+| `doctor` | `5.40 ms` |
+| `gha` | `5.60 ms` |
 
 ### Peer Micro-Benchmarks (Scope Difference Disclosed)
 

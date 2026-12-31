@@ -185,6 +185,7 @@ const redosAlt7 = callJson("redos_analyze", { pattern: "^(abcdefg|abcdefg)+$" })
 const redosIda4 = callJson("redos_analyze", { pattern: "(abcd)+.*(abcd)+" });
 const redosLin7 = callJson("redos_analyze", { pattern: "^(abcdefg)+$" });
 const redosIda8 = callJson("redos_analyze", { pattern: "(abcdefgh)+.*(abcdefgh)+" });
+const redosIda13 = callJson("redos_analyze", { pattern: "(abcdefghijklm)+.*(abcdefghijklm)+" });
 const redosPref65 = callJson("redos_analyze", { pattern: "x{65}(a+)+$" });
 const redosInconc = callJson("redos_analyze", { pattern: "^(abcdefghijklmnopqrstuvwxyz|abcdefghijklmnopqrstuvwxyz)+$" });
 const redosWordB = callJson("redos_analyze", { pattern: "\\bfoo\\b" });
@@ -224,6 +225,18 @@ const redosAltBridgeAUnderB = callJson("redos_analyze", { pattern: "^.*(?:-|a_b)
 const redosAltBothSides = callJson("redos_analyze", { pattern: "^(?:a|b)+(?:-|ab)(?:a|b)+$" });
 const redosAltSafeDash = callJson("redos_analyze", { pattern: "^.*-(?:\\d|[a-z])+$" });
 const redosAltSafeA1Under = callJson("redos_analyze", { pattern: "^.*(?:-|a1)(?:[a-z]|_)+$" });
+const prodBridgeVulnPats = [
+  ["redos_prod_bridge_dash_ab_abab", "^.*(?:-|ab)(?:[ab][ab])+$"],
+  ["redos_prod_bridge_dash_ab_ab2", "^.*(?:-|ab)(?:[ab]{2})+$"],
+  ["redos_prod_bridge_x_ab_ab3", "^.*(?:x|ab)(?:[ab]{3})+$"],
+  ["redos_prod_bridge_x_ab_a_ab", "^.*(?:x|ab)(?:a[ab])+$"],
+  ["redos_prod_bridge_x_ab_ab_b", "^.*(?:x|ab)(?:[ab]b)+$"],
+  ["redos_prod_bridge_ab_dash_ab_ab", "^(?:ab)+(?:-|ab)(?:ab)+$"],
+];
+const prodBridgeVulnResults = prodBridgeVulnPats.map(([name, pat]) => [name, pat, callJson("redos_analyze", { pattern: pat })]);
+const redosProdSafeA = callJson("redos_analyze", { pattern: "^.*(?:x|ab)(?:[ab]a)+$" });
+const redosProdSafeB = callJson("redos_analyze", { pattern: "^.*(?:x|ab)(?:b[ab])+$" });
+const redosProdSafeDash = callJson("redos_analyze", { pattern: "^.*-(?:[ab][ab])+$" });
 
 // 4. PubGrub solver
 const pgSat = callJson("pubgrub_solve", {
@@ -361,7 +374,8 @@ const checks = [
   ["redos_alt7_eda_detected", redosAlt7.parsed.ok === true && redosAlt7.parsed.vulnerable === true && redosAlt7.parsed.ambiguity === "EDA" && redosAlt7.parsed.witnessPaths >= 2],
   ["redos_ida4_detected", redosIda4.parsed.ok === true && redosIda4.parsed.vulnerable === true && redosIda4.parsed.ambiguity === "IDA" && redosIda4.parsed.witnessPaths >= 2],
   ["redos_lin7_stays_safe", redosLin7.parsed.ok === true && redosLin7.parsed.vulnerable === false && redosLin7.parsed.inconclusive === false && redosLin7.parsed.status === "safe"],
-  ["redos_ida8_inconclusive", redosIda8.parsed.ok === true && redosIda8.parsed.vulnerable === false && redosIda8.parsed.inconclusive === true && redosIda8.parsed.status === "inconclusive"],
+  ["redos_ida8_detected", redosIda8.parsed.ok === true && redosIda8.parsed.vulnerable === true && redosIda8.parsed.inconclusive === false && redosIda8.parsed.status === "vulnerable" && redosIda8.parsed.ambiguity === "IDA" && redosIda8.parsed.witnessPaths >= 2],
+  ["redos_ida13_inconclusive", redosIda13.parsed.ok === true && redosIda13.parsed.vulnerable === false && redosIda13.parsed.inconclusive === true && redosIda13.parsed.status === "inconclusive"],
   ["redos_prefix65_eda_witness", redosPref65.parsed.ok === true && redosPref65.parsed.vulnerable === true && redosPref65.parsed.witness.prefix.startsWith("x".repeat(65)) && redosPref65.parsed.witnessPaths >= 2],
   ["redos_long_cycle_inconclusive", redosInconc.parsed.ok === true && redosInconc.parsed.vulnerable === false && redosInconc.parsed.inconclusive === true && redosInconc.parsed.status === "inconclusive"],
   ["redos_unsupported_escape_b_rejected", redosWordB.parsed.ok === false],
@@ -401,6 +415,18 @@ const checks = [
   ["redos_alt_both_sides_ida", redosAltBothSides.parsed.ok === true && redosAltBothSides.parsed.vulnerable === true && redosAltBothSides.parsed.ambiguity === "IDA" && redosAltBothSides.parsed.witnessPaths >= 2],
   ["redos_alt_safe_dash", redosAltSafeDash.parsed.ok === true && redosAltSafeDash.parsed.status === "safe" && redosAltSafeDash.parsed.vulnerable === false && redosAltSafeDash.parsed.inconclusive === false],
   ["redos_alt_safe_a1_under", redosAltSafeA1Under.parsed.ok === true && redosAltSafeA1Under.parsed.status === "safe" && redosAltSafeA1Under.parsed.vulnerable === false && redosAltSafeA1Under.parsed.inconclusive === false],
+  ...prodBridgeVulnResults.map(([name, pat, res]) => [
+    name,
+    res.parsed.ok === true &&
+      res.parsed.status === "vulnerable" &&
+      res.parsed.vulnerable === true &&
+      res.parsed.ambiguity === "IDA" &&
+      res.parsed.witnessPaths >= 2 &&
+      new RegExp(pat).test(res.parsed.witness.example) === false,
+  ]),
+  ["redos_prod_safe_ab_a", redosProdSafeA.parsed.ok === true && redosProdSafeA.parsed.status === "safe" && redosProdSafeA.parsed.vulnerable === false && redosProdSafeA.parsed.inconclusive === false],
+  ["redos_prod_safe_b_ab", redosProdSafeB.parsed.ok === true && redosProdSafeB.parsed.status === "safe" && redosProdSafeB.parsed.vulnerable === false && redosProdSafeB.parsed.inconclusive === false],
+  ["redos_prod_safe_dash_abab", redosProdSafeDash.parsed.ok === true && redosProdSafeDash.parsed.status === "safe" && redosProdSafeDash.parsed.vulnerable === false && redosProdSafeDash.parsed.inconclusive === false],
   ["pubgrub_sat_verified", pgSat.parsed.ok === true && pgSat.parsed.satisfiable === true && pgSat.parsed.verified === true && pgSat.parsed.solution.foo === "1.0.0"],
   ["pubgrub_unsat_explanation", pgUnsat.parsed.ok === true && pgUnsat.parsed.satisfiable === false && pgUnsat.parsed.status === "unsatisfiable" && pgUnsat.parsed.explanation.includes("version solving failed")],
   ["pubgrub_caret_excludes_next_major_pre", pgPreBound.parsed.ok === true && pgPreBound.parsed.satisfiable === true && pgPreBound.parsed.solution.foo === "1.0.0"],
@@ -468,6 +494,12 @@ if (failed.length > 0) {
     redosAltBothSides: redosAltBothSides.parsed,
     redosAltSafeDash: redosAltSafeDash.parsed,
     redosAltSafeA1Under: redosAltSafeA1Under.parsed,
+    redosIda8: redosIda8.parsed,
+    redosIda13: redosIda13.parsed,
+    prodBridgeVulnResults: prodBridgeVulnResults.map(([n, , r]) => [n, r.parsed]),
+    redosProdSafeA: redosProdSafeA.parsed,
+    redosProdSafeB: redosProdSafeB.parsed,
+    redosProdSafeDash: redosProdSafeDash.parsed,
     pgPreBound: pgPreBound.parsed,
     pgCaret0: pgCaret0.parsed,
     pgOverflow: pgOverflow.parsed,

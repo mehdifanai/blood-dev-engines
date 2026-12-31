@@ -3,7 +3,7 @@ namespace dev_engines_cli
 /// Pure-Blood CLI wrapper over the six zero-capability `blood-dev-engines` libraries.
 /// Zero `std.os.Libc` usage; reads files via `std.sys.Fs` or stdin via `std.sys.Stdio`.
 priv fn print_usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("blood-dev-engines CLI v0.1.0 (6 zero-capability engines)")
+    std.sys.Stdio.eprintln("blood-dev-engines CLI v0.1.1 (6 zero-capability engines)")
     std.sys.Stdio.eprintln("Usage:")
     std.sys.Stdio.eprintln("  dev_engines_cli dagre [FILE|-]")
     std.sys.Stdio.eprintln("  dev_engines_cli gha [FILE|-]")
